@@ -17,7 +17,7 @@ struct MiniPlayer: View {
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .accessibilityLabel("Video")
                     } else {
-                        ArtworkView(name: player.current?.artwork, isBook: player.isBook, corner: 6)
+                        ArtworkView(name: player.artworkName, isBook: player.isBook, corner: 6)
                             .frame(width: 42, height: 42)
                     }
                     VStack(alignment: .leading, spacing: 2) {
@@ -96,7 +96,7 @@ struct PlayerView: View {
                     .clipShape(RoundedRectangle(cornerRadius: isSideways ? 0 : 14, style: .continuous))
                     .padding(.horizontal, isSideways ? 0 : -16)
             } else {
-                ArtworkView(name: player.current?.artwork, isBook: player.isBook, corner: 20)
+                ArtworkView(name: player.artworkName, isBook: player.isBook, corner: 20)
                     .frame(maxWidth: 380)
                     .shadow(color: .black.opacity(0.2), radius: 16, y: 8)
             }

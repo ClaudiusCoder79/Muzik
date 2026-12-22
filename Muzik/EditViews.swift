@@ -1,6 +1,7 @@
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Edits one song or one file of a book.
 struct TrackEditor: View {
@@ -156,6 +157,7 @@ struct ArtworkChooser: View {
     @State private var message: String?
     @State private var isBusy = false
     @State private var photo: PhotosPickerItem?
+    @State private var isChoosingFile = false
 
     private let columns = [GridItem(.adaptive(minimum: 130), spacing: 14, alignment: .top)]
 
@@ -175,6 +177,11 @@ struct ArtworkChooser: View {
                     PhotosPicker(selection: $photo, matching: .images) {
                         Label("Choose from Photos", systemImage: "photo.on.rectangle")
                     }
+                    Button { isChoosingFile = true } label: {
+                        Label("Choose from Files", systemImage: "folder")
+                    }
+                    .disabled(isBusy)
+                    .fileImporter(isPresented: $isChoosingFile, allowedContentTypes: [.image]) { useFile($0) }
                     Button("Use the file's own artwork") {
                         library.edit(group.tracks.map(\.id)) { $0.artwork = nil }
                         dismiss()
@@ -263,6 +270,15 @@ struct ArtworkChooser: View {
         } else {
             message = "There's no picture to paste. In Safari, press and hold a cover and tap Copy."
         }
+    }
+
+    private func useFile(_ result: Result<URL, Error>) {
+        guard case .success(let url) = result else { return }
+        let hasAccess = url.startAccessingSecurityScopedResource()
+        defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
+        isBusy = true
+        message = nil
+        save(try? Data(contentsOf: url))
     }
 
     private func copiedLink(_ text: String?) -> URL? {

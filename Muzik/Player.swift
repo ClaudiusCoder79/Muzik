@@ -40,6 +40,11 @@ final class Player: ObservableObject {
 
     /// What the radio says is playing now, if it says so.
     @Published private(set) var radioSong: String?
+    @Published private(set) var radioCover: String?
+    /// Newest first.
+    @Published private(set) var recentSongs: [RadioSong] = []
+
+    var artworkName: String? { isRadio ? (radioCover ?? current?.artwork) : current?.artwork }
 
     var titleText: String { radioSong ?? current?.title ?? "" }
     var artistText: String { radioSong == nil ? (current?.artist ?? "") : (current?.title ?? "") }
@@ -63,6 +68,12 @@ final class Player: ObservableObject {
     private var itemWatcher: AnyCancellable?
     private var watchers: Set<AnyCancellable> = []
     private var radioReader: RadioReader?
+    private var radioAddress = 0
+    private var radioTimer: Task<Void, Never>?
+    private var songListTask: Task<Void, Never>?
+    private var coverTask: Task<Void, Never>?
+    /// True once the stream itself has named a song. Then the website isn't needed for that.
+    private var streamNamesSongs = false
     private var chapterTask: Task<Void, Never>?
     private let settings = UserDefaults.standard
 
@@ -145,7 +156,103 @@ final class Player: ObservableObject {
         queue = [station]
         unshuffledQueue = queue
         index = 0
+        radioAddress = 0
+        recentSongs = []
+        streamNamesSongs = false
         load(at: 0, autoplay: true)
+    }
+
+    private var radioAddresses: [String] {
+        guard let current, let first = current.streamURL else { return [] }
+        return [first] + (current.spareURLs ?? [])
+    }
+
+    /// This address doesn't work. Try the next one, or give up after the last.
+    private func radioFailed() {
+        if isPlaying, radioAddress + 1 < radioAddresses.count {
+            radioAddress += 1
+            load(at: 0, autoplay: true)
+        } else {
+            radioAddress = 0
+            let name = current?.title ?? "this station"
+            pause()
+            errorMessage = "Can't play \"\(name)\" right now. Check your internet connection and try again."
+        }
+    }
+
+    private func stopRadioTasks() {
+        radioTimer?.cancel()
+        songListTask?.cancel()
+        coverTask?.cancel()
+        radioReader = nil
+        radioSong = nil
+        radioCover = nil
+    }
+
+    private func startRadioTasks(_ station: Track) {
+        // Some addresses never answer. Don't wait for ever.
+        radioTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard !Task.isCancelled, let self, self.isRadio, self.isPlaying, self.pendingSeek != nil else { return }
+            self.radioFailed()
+        }
+        guard station.id == Station.voxFMID else { return }
+        songListTask = Task { [weak self] in
+            while !Task.isCancelled {
+                if let list = await VoxSongs.load(), !Task.isCancelled {
+                    self?.useSongList(list)
+                }
+                try? await Task.sleep(for: .seconds(40))
+            }
+        }
+    }
+
+    private func useSongList(_ list: VoxSongs) {
+        guard isRadio else { return }
+        if !list.recent.isEmpty { recentSongs = list.recent }
+        if !streamNamesSongs { showSong(list.current) }
+    }
+
+    /// The stream says "Artist - Title", or its own name between songs.
+    private func streamSaid(_ text: String) {
+        guard isRadio, let station = current else { return }
+        let parts = text.components(separatedBy: " - ").map { $0.trimmingCharacters(in: .whitespaces) }
+        let isSong = parts.count >= 2 && !parts[0].isEmpty && !parts[1].isEmpty
+            && !text.lowercased().hasPrefix(station.title.lowercased())
+        guard isSong else {
+            if streamNamesSongs { showSong(nil) }
+            return
+        }
+        streamNamesSongs = true
+        let song = RadioSong(title: parts.dropFirst().joined(separator: " - "), artist: parts[0],
+                             time: Date().formatted(date: .omitted, time: .shortened), image: nil)
+        // VOX FM's own list has covers, so keep that one.
+        if station.id != Station.voxFMID, recentSongs.first?.name != song.name {
+            recentSongs = Array(([song] + recentSongs).prefix(30))
+        }
+        showSong(song)
+    }
+
+    private func showSong(_ song: RadioSong?) {
+        guard radioSong != song?.name else { return }
+        radioSong = song?.name
+        radioCover = nil
+        updateLockScreen()
+        coverTask?.cancel()
+        guard let song else { return }
+        let image = song.image ?? recentSongs.first { $0.name == song.name }?.image
+        coverTask = Task { [weak self] in
+            var data: Data?
+            if let image { data = try? await ArtworkSearch.fetch(image) }
+            if data == nil, !Task.isCancelled {
+                data = try? await ArtworkSearch.best(.song, title: song.title, artist: song.artist)
+            }
+            guard let data, !Task.isCancelled else { return }
+            let name = await Task.detached { LibraryScanner.saveArtwork(data, isTemporary: true) }.value
+            guard !Task.isCancelled, let self, self.radioSong == song.name else { return }
+            self.radioCover = name
+            self.updateLockScreen()
+        }
     }
 
     /// The station stopped sending, or the phone changed network. Connect again,
@@ -229,18 +336,18 @@ final class Player: ObservableObject {
         isPlaying = autoplay
 
         // Exact timing means reading the whole file, so only do that for files on this device.
-        let url = track.url
+        var url = track.url
+        if isRadio, radioAddresses.indices.contains(radioAddress),
+           let address = URL(string: radioAddresses[radioAddress]) {
+            url = address
+        }
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: url.isFileURL])
         let item = AVPlayerItem(asset: asset)
         item.audioTimePitchAlgorithm = .timeDomain
-        radioSong = nil
-        radioReader = nil
+        stopRadioTasks()
         if isRadio {
-            let reader = RadioReader { [weak self] song in
-                guard let self, self.isRadio else { return }
-                self.radioSong = song
-                self.updateLockScreen()
-            }
+            startRadioTasks(track)
+            let reader = RadioReader { [weak self] text in self?.streamSaid(text) }
             let output = AVPlayerItemMetadataOutput(identifiers: nil)
             output.setDelegate(reader, queue: .main)
             item.add(output)
@@ -275,10 +382,14 @@ final class Player: ObservableObject {
             if isPlaying { startAudio() }
             updateLockScreen()
         case .failed:
+            if isRadio {
+                radioFailed()
+                return
+            }
             isPlaying = false
             pendingSeek = nil
             let name = current?.title ?? "this file"
-            errorMessage = isPodcast || isRadio
+            errorMessage = isPodcast
                 ? "Can't play \"\(name)\". Check your internet connection and try again."
                 : "Can't play \"\(name)\". It may be damaged or copy-protected."
             updateLockScreen()
@@ -314,8 +425,7 @@ final class Player: ObservableObject {
             // Let go of the stream, so it stops using data.
             itemWatcher = nil
             pendingSeek = nil
-            radioReader = nil
-            radioSong = nil
+            stopRadioTasks()
             player.replaceCurrentItem(with: nil)
         }
         saveState()
@@ -778,7 +888,7 @@ final class Player: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? (isSpoken ? speed : 1) : 0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: isSpoken ? speed : 1
         ]
-        if let name = track.artwork, let image = ArtworkStore.image(name) {
+        if let name = artworkName, let image = ArtworkStore.image(name) {
             info[MPMediaItemPropertyArtwork] = lockScreenArtwork(image)
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -787,22 +897,20 @@ final class Player: ObservableObject {
 
 /// Listens for song names sent along with a radio stream.
 private final class RadioReader: NSObject, AVPlayerItemMetadataOutputPushDelegate {
-    private let onSong: @MainActor (String?) -> Void
+    private let onText: @MainActor (String) -> Void
 
-    init(onSong: @escaping @MainActor (String?) -> Void) { self.onSong = onSong }
+    init(onText: @escaping @MainActor (String) -> Void) { self.onText = onText }
 
     func metadataOutput(_ output: AVPlayerItemMetadataOutput,
                         didOutputTimedMetadataGroups groups: [AVTimedMetadataGroup],
                         from track: AVPlayerItemTrack?) {
         let items = groups.flatMap(\.items)
-        let send = onSong
+        let send = onText
         Task { @MainActor in
             for item in items where item.identifier == .icyMetadataStreamTitle
                 || item.identifier == .commonIdentifierTitle {
                 let text = (try? await item.load(.stringValue))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                // Stations send a dash or their own name when no song is playing.
-                let isSong = text.count > 3 && !text.lowercased().hasPrefix("vox fm")
-                send(isSong ? text : nil)
+                send(text)
             }
         }
     }

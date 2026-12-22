@@ -1,69 +1,211 @@
 import SwiftUI
 import UIKit
 
-enum Stations {
-    /// Made once, when it's first needed.
-    @MainActor static let voxFM = Track(
-        id: "radio:voxfm", size: 0, modified: 0, title: "VOX FM", artist: "Live radio",
-        albumArtist: "", album: "", trackNumber: 0, discNumber: 0, duration: 0,
-        artwork: drawCover("VOX FM"), isBook: false,
-        streamURL: "https://ic2.smcdn.pl/3990-1.mp3", isLive: true)
-
-    /// A plain cover with the station's name, for the player and the Lock Screen.
-    @MainActor private static func drawCover(_ name: String) -> String? {
-        let size = CGSize(width: 800, height: 800)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let data = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.9) { context in
-            UIColor(red: 0.05, green: 0.36, blue: 0.42, alpha: 1).setFill()
-            context.fill(CGRect(origin: .zero, size: size))
-            let text = name as NSString
-            let style: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 150, weight: .bold),
-                .foregroundColor: UIColor.white
-            ]
-            let area = text.size(withAttributes: style)
-            text.draw(at: CGPoint(x: (size.width - area.width) / 2, y: (size.height - area.height) / 2),
-                      withAttributes: style)
-        }
-        return LibraryScanner.saveArtwork(data)
-    }
-}
-
 struct RadioTab: View {
     let openPlayer: () -> Void
-    @EnvironmentObject private var player: Player
 
-    private var isOn: Bool { player.isRadio && player.isPlaying }
+    @EnvironmentObject private var player: Player
+    @EnvironmentObject private var stations: StationStore
+    @State private var isAdding = false
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 20) {
-                    ArtworkView(name: Stations.voxFM.artwork, corner: 20)
-                        .frame(maxWidth: 280)
-                    VStack(spacing: 4) {
-                        Text("VOX FM").font(.title2.bold())
-                        Text(isOn ? (player.radioSong ?? "Playing live") : "Live radio")
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
+            List {
+                Section("My stations") {
+                    ForEach(stations.stations) { station in
+                        StationRow(station: station)
                     }
-                    Button {
-                        if player.isRadio { player.togglePlay() } else { player.playRadio(Stations.voxFM) }
-                    } label: {
-                        Label(isOn ? "Stop" : "Listen", systemImage: isOn ? "stop.fill" : "play.fill")
-                            .frame(maxWidth: 240)
+                    .onDelete { stations.remove(at: $0) }
+                    .onMove { source, destination in
+                        var order = stations.stations.map(\.id)
+                        order.move(fromOffsets: source, toOffset: destination)
+                        stations.reorder(order)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+                    if stations.stations.isEmpty {
+                        Button("Bring back the first stations") { stations.addStarters() }
+                    }
                 }
-                .padding()
-                .frame(maxWidth: .infinity)
+                if player.isRadio, !player.recentSongs.isEmpty {
+                    Section("Recently played on " + (player.current?.title ?? "")) {
+                        ForEach(player.recentSongs) { SongRow(song: $0) }
+                    }
+                }
             }
+            .listStyle(.plain)
             .navigationTitle("Radio")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { EditButton() }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { isAdding = true } label: { Label("Add station", systemImage: "plus") }
+                }
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if player.current != nil { MiniPlayer(open: openPlayer) }
         }
+        .sheet(isPresented: $isAdding) { AddStationView() }
+    }
+}
+
+/// Tap to listen, tap again to stop.
+struct StationRow: View {
+    let station: Station
+    @EnvironmentObject private var player: Player
+
+    private var isCurrent: Bool { player.isRadio && player.current?.id == station.id }
+    private var isOn: Bool { isCurrent && player.isPlaying }
+
+    var body: some View {
+        Button {
+            if isCurrent { player.togglePlay() } else { player.playRadio(station.track) }
+        } label: {
+            HStack(spacing: 14) {
+                ArtworkView(name: station.artwork, corner: 10).frame(width: 60, height: 60)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(station.name)
+                        .font(.headline)
+                        .foregroundStyle(isCurrent ? Color.brand : Color.primary)
+                        .lineLimit(1)
+                    Text(isOn ? (player.radioSong ?? "Playing live") : "Live radio")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: isOn ? "stop.circle.fill" : "play.circle")
+                    .font(.system(size: 32, weight: .light))
+                    .foregroundStyle(Color.brand)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(isOn ? "Stops" : "Plays")
+    }
+}
+
+struct SongRow: View {
+    let song: RadioSong
+
+    var body: some View {
+        HStack(spacing: 12) {
+            AsyncImage(url: song.image) { image in
+                image.resizable().scaledToFill()
+            } placeholder: {
+                Image(systemName: "music.note")
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.secondarySystemBackground))
+            }
+            .frame(width: 44, height: 44)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(song.title).lineLimit(1)
+                Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Text(song.time ?? "").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+        .contextMenu {
+            Button { UIPasteboard.general.string = song.name } label: {
+                Label("Copy song name", systemImage: "doc.on.doc")
+            }
+        }
+    }
+}
+
+/// Search for stations, or paste a stream address.
+struct AddStationView: View {
+    @EnvironmentObject private var stations: StationStore
+    @EnvironmentObject private var player: Player
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("radioCountry") private var country = "PL"
+    @State private var search = ""
+    @State private var results: [Station] = []
+    @State private var isSearching = false
+    @State private var message: String?
+    @State private var newName = ""
+
+    private let countries = [("PL", "Poland"), ("GB", "United Kingdom"), ("DE", "Germany"),
+                             ("US", "United States"), ("", "Everywhere")]
+
+    private var address: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isAddress: Bool { address.lowercased().hasPrefix("http") }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if isAddress {
+                    Section("Add this address") {
+                        TextField("Station name", text: $newName)
+                        Button("Add station") { addAddress() }
+                            .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty || URL(string: address) == nil)
+                    }
+                } else {
+                    Picker("Country", selection: $country) {
+                        ForEach(countries, id: \.0) { Text($0.1).tag($0.0) }
+                    }
+                    if isSearching { ProgressView().frame(maxWidth: .infinity) }
+                    if let message { Text(message).foregroundStyle(.secondary) }
+                    Section(address.isEmpty ? "Most popular" : "Results") {
+                        ForEach(results) { row($0) }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "Station name or stream address")
+            .autocorrectionDisabled()
+            .navigationTitle("Add station")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
+            }
+            // Searches again when the name or country changes, after a short pause in typing.
+            .task(id: country + "|" + address) { await find() }
+        }
+    }
+
+    private func row(_ station: Station) -> some View {
+        HStack(spacing: 8) {
+            StationRow(station: station)
+            if stations.contains(station) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .accessibilityLabel("Added")
+            } else {
+                Button { stations.add(station) } label: {
+                    Image(systemName: "plus.circle.fill").font(.title2).frame(width: 44, height: 44)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Add \(station.name)")
+            }
+        }
+    }
+
+    private func find() async {
+        guard !isAddress else { return }
+        try? await Task.sleep(for: .milliseconds(500))
+        guard !Task.isCancelled else { return }
+        isSearching = true
+        message = nil
+        do {
+            let found = try await StationDirectory.search(address, country: country)
+            guard !Task.isCancelled else { return }
+            results = found
+            if found.isEmpty { message = "Nothing found. Try a shorter name, or choose Everywhere." }
+        } catch {
+            guard !Task.isCancelled else { return }
+            results = []
+            message = "Couldn't load the station list. Check your connection and try again."
+        }
+        isSearching = false
+    }
+
+    private func addAddress() {
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        stations.add(Station(id: "radio:" + UUID().uuidString, name: name, addresses: [address]))
+        dismiss()
     }
 }

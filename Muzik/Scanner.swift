@@ -120,19 +120,44 @@ enum LibraryScanner {
         let directory = Folders.documents.appendingPathComponent(folder)
         // A loose picture in a top-level folder isn't a cover for everything in it.
         guard !["", Folders.music, Folders.books].contains(folder) else { return nil }
-        for name in ["cover.jpg", "folder.jpg", "cover.png", "folder.png", "Cover.jpg", "Folder.jpg"] {
-            if let data = try? Data(contentsOf: directory.appendingPathComponent(name)) {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        for wanted in ["cover", "folder", "front"] {
+            for file in files where ["jpg", "jpeg", "png"].contains((file as NSString).pathExtension.lowercased()) {
+                guard (file as NSString).deletingPathExtension.lowercased() == wanted,
+                      let data = try? Data(contentsOf: directory.appendingPathComponent(file)) else { continue }
                 return saveArtwork(data)
             }
         }
         return nil
     }
 
+    /// Finds covers that were put in a folder after its songs were first read.
+    static func addFolderCovers(_ tracks: [Track]) -> (tracks: [Track], changed: [String]) {
+        var tracks = tracks
+        var changed: [String] = []
+        var checked: [String: String?] = [:]
+        for position in tracks.indices where tracks[position].artwork == nil {
+            let folder = tracks[position].folder
+            let cover: String?
+            if let known = checked[folder] {
+                cover = known
+            } else {
+                cover = folderArtwork(folder)
+                checked[folder] = .some(cover)
+            }
+            if let cover {
+                tracks[position].artwork = cover
+                changed.append(tracks[position].id)
+            }
+        }
+        return (tracks, changed)
+    }
+
     /// Saves a smaller copy of the picture. The same cover is only stored once.
-    static func saveArtwork(_ data: Data) -> String? {
+    static func saveArtwork(_ data: Data, isTemporary: Bool = false) -> String? {
         let hash = SHA256.hash(data: data).prefix(12).map { String(format: "%02x", $0) }.joined()
-        let name = hash + ".jpg"
-        let target = Folders.artwork.appendingPathComponent(name)
+        let name = (isTemporary ? "tmp-" : "") + hash + ".jpg"
+        let target = Folders.artworkFile(name)
         if FileManager.default.fileExists(atPath: target.path) { return name }
 
         guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }

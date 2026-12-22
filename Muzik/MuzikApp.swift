@@ -7,6 +7,7 @@ struct MuzikApp: App {
     @StateObject private var player = Player()
     @StateObject private var playlists = PlaylistStore()
     @StateObject private var podcasts = PodcastStore()
+    @StateObject private var stations = StationStore()
     @StateObject private var downloads = EpisodeDownloads()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -18,6 +19,7 @@ struct MuzikApp: App {
                 .environmentObject(playlists)
                 .environmentObject(podcasts)
                 .environmentObject(downloads)
+                .environmentObject(stations)
                 .tint(Color.brand)
                 .onChange(of: library.tracks) { _, tracks in player.refresh(from: tracks) }
                 .task {

@@ -21,6 +21,8 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
     var isVideo: Bool? = nil
     /// Live radio: no start, end or position.
     var isLive: Bool? = nil
+    /// Other addresses to try if a station's first one doesn't work.
+    var spareURLs: [String]? = nil
 
     var url: URL {
         guard let streamURL else { return Folders.documents.appendingPathComponent(id) }
@@ -95,10 +97,17 @@ enum Folders {
     static let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     static let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     static let artwork = support.appendingPathComponent("Artwork", isDirectory: true)
+
+    /// Covers of songs on the radio start with "tmp-" and are kept where iOS can clear them away.
+    static func artworkFile(_ name: String) -> URL {
+        let folder = name.hasPrefix("tmp-") ? FileManager.default.temporaryDirectory : artwork
+        return folder.appendingPathComponent(name)
+    }
     static let index = support.appendingPathComponent("library.json")
     static let edits = support.appendingPathComponent("edits.json")
     static let playlists = support.appendingPathComponent("playlists.json")
 
+    static let stations = support.appendingPathComponent("stations.json")
     static let podcasts = support.appendingPathComponent("podcasts.json")
     static let episodes = support.appendingPathComponent("Episodes", isDirectory: true)
 

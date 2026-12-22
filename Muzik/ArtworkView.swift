@@ -11,7 +11,7 @@ enum ArtworkStore {
 
     static func image(_ name: String) -> UIImage? {
         if let saved = cache.object(forKey: name as NSString) { return saved }
-        guard let image = UIImage(contentsOfFile: Folders.artwork.appendingPathComponent(name).path) else { return nil }
+        guard let image = UIImage(contentsOfFile: Folders.artworkFile(name).path) else { return nil }
         cache.setObject(image, forKey: name as NSString)
         return image
     }

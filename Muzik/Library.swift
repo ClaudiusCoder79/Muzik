@@ -64,7 +64,16 @@ final class Library: ObservableObject {
             newCount += 1
         }
 
-        guard newCount > 0 || found.count != files.count else { return }
+        let read = found
+        let covers = await Task.detached { LibraryScanner.addFolderCovers(read) }.value
+        found = covers.tracks
+        if !covers.changed.isEmpty {
+            // Your own cover wins over one that was downloaded earlier.
+            for id in covers.changed { edits[id]?.artwork = nil }
+            saveEdits()
+        }
+
+        guard newCount > 0 || !covers.changed.isEmpty || found.count != files.count else { return }
         files = found
         rebuild()
         if let data = try? JSONEncoder().encode(found) {

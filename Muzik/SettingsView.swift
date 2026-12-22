@@ -12,6 +12,8 @@ struct Backup: Codable {
     var episodes: [String: EpisodeState]
     var bookProgress: [String: BookProgress]
     var upNext: [Track]
+    /// Missing in backups made before version 1.8.
+    var stations: [Station]?
 }
 
 struct BackupFile: FileDocument {
@@ -35,6 +37,7 @@ struct SettingsView: View {
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var playlists: PlaylistStore
     @EnvironmentObject private var podcasts: PodcastStore
+    @EnvironmentObject private var stations: StationStore
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Library.autoArtworkKey) private var autoArtwork = true
     @AppStorage("autoDeleteEpisodes") private var autoDelete = true
@@ -93,7 +96,7 @@ struct SettingsView: View {
         let last = lastBackup > 0
             ? "Last backup: " + Date(timeIntervalSince1970: lastBackup).formatted(date: .abbreviated, time: .shortened)
             : "You haven't made a backup yet."
-        return "Saves your playlists, edits, covers, podcasts and your place in books and episodes. "
+        return "Saves your playlists, edits, covers, podcasts, radio stations and your place in books and episodes. "
             + "Your music and audiobook files aren't included. Save it in iCloud Drive, so it's safe if Muzik is deleted. "
             + last
     }
@@ -114,7 +117,8 @@ struct SettingsView: View {
             return show
         }
         let backup = Backup(playlists: playlists.playlists, edits: edits, artwork: artwork, podcasts: shows,
-                            episodes: player.episodes, bookProgress: player.progress, upNext: player.upNext)
+                            episodes: player.episodes, bookProgress: player.progress, upNext: player.upNext,
+                            stations: stations.stations)
         guard let data = try? JSONEncoder().encode(backup) else {
             message = "The backup couldn't be made."
             return
@@ -136,6 +140,7 @@ struct SettingsView: View {
         playlists.restore(backup.playlists)
         player.restore(progress: backup.bookProgress, episodes: backup.episodes, upNext: backup.upNext)
         podcasts.restore(backup.podcasts)
+        if let saved = backup.stations { stations.restore(saved) }
         message = "Backup restored."
     }
 }
