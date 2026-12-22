@@ -52,7 +52,7 @@ final class PodcastStore: ObservableObject {
         var address = address.trimmingCharacters(in: .whitespacesAndNewlines)
         if !address.lowercased().hasPrefix("http") { address = "https://" + address }
         guard podcast(address) == nil else { return nil }
-        guard let url = URL(string: address) else { return "That address doesn't look right." }
+        guard isWebAddress(address), let url = URL(string: address) else { return "That address doesn't look right." }
         do {
             guard var podcast = try await Self.readFeed(url, address: address) else {
                 return "That address isn't a podcast feed."
@@ -75,7 +75,11 @@ final class PodcastStore: ObservableObject {
     /// Follows the podcasts in a backup. Their episodes and covers load again.
     func restore(_ saved: [Podcast]) {
         let known = Set(podcasts.map(\.id))
-        podcasts += saved.filter { !known.contains($0.id) }
+        podcasts += saved.filter { !known.contains($0.id) && isWebAddress($0.id) }.map { show in
+            var show = show
+            show.artwork = nil
+            return show
+        }
         sortAndSave()
         Task { await refresh() }
     }
@@ -128,7 +132,7 @@ final class PodcastStore: ObservableObject {
     }
 
     private nonisolated static func downloadArtwork(_ address: String?) async -> String? {
-        guard let address, let url = URL(string: address), let data = try? await download(url) else { return nil }
+        guard let address, isWebAddress(address), let url = URL(string: address), let data = try? await download(url) else { return nil }
         return await Task.detached { LibraryScanner.saveArtwork(data) }.value
     }
 

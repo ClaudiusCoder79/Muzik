@@ -160,7 +160,10 @@ enum LibraryScanner {
         let target = Folders.artworkFile(name)
         if FileManager.default.fileExists(atPath: target.path) { return name }
 
-        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
+        // Refuse anything far bigger than a real cover, so a bad file can't use up the phone's memory.
+        guard data.count <= 30_000_000 else { return nil }
+        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0,
+              image.size.width * image.size.height <= 60_000_000 else { return nil }
         let scale = min(1, 900 / max(image.size.width, image.size.height))
         let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
         let format = UIGraphicsImageRendererFormat()

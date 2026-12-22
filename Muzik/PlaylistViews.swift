@@ -104,7 +104,7 @@ struct SongPicker: View {
 
     private var songs: [Track] {
         let existing = Set(playlists.playlist(playlistID)?.trackIDs ?? [])
-        return library.songs.filter { song in
+        return library.allSongs.filter { song in
             guard !existing.contains(song.id) else { return false }
             return search.isEmpty
                 || song.title.localizedStandardContains(search)

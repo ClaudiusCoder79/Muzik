@@ -50,6 +50,9 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+                }
                 Section("Music and audiobooks") {
                     Toggle("Download missing artwork", isOn: $autoArtwork)
                 }

@@ -41,13 +41,20 @@ final class Player: ObservableObject {
     /// What the radio says is playing now, if it says so.
     @Published private(set) var radioSong: String?
     @Published private(set) var radioCover: String?
+    /// True while the radio is joining, or trying to get its connection back.
+    @Published private(set) var isRadioConnecting = false
+
+    var radioStatus: String { isRadioConnecting ? "Connecting…" : (radioSong ?? "Playing live") }
     /// Newest first.
     @Published private(set) var recentSongs: [RadioSong] = []
 
     var artworkName: String? { isRadio ? (radioCover ?? current?.artwork) : current?.artwork }
 
     var titleText: String { radioSong ?? current?.title ?? "" }
-    var artistText: String { radioSong == nil ? (current?.artist ?? "") : (current?.title ?? "") }
+    var artistText: String {
+        if isRadio, isRadioConnecting { return "Connecting…" }
+        return radioSong == nil ? (current?.artist ?? "") : (current?.title ?? "")
+    }
 
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
     var isBook: Bool { bookID != nil }
@@ -71,7 +78,16 @@ final class Player: ObservableObject {
     private var watchers: Set<AnyCancellable> = []
     private var radioReader: RadioReader?
     private var radioAddress = 0
-    private var radioTimer: Task<Void, Never>?
+    private var radioPlayer: AVPlayer?
+    private var radioWatcher: AnyCancellable?
+    private var radioClock: Task<Void, Never>?
+    private var radioRetry: Task<Void, Never>?
+    private var radioRetries = 0
+    private var radioHasPlayed = false
+    private var radioLastTime = 0.0
+    private var radioSecondsStuck = 0
+    private var radioSecondsPlayed = 0
+    private let radioQueue = DispatchQueue(label: "muzik.radio.songnames")
     private var songListTask: Task<Void, Never>?
     private var coverTask: Task<Void, Never>?
     /// True once the stream itself has named a song. Then the website isn't needed for that.
@@ -169,55 +185,183 @@ final class Player: ObservableObject {
         return [first] + (current.spareURLs ?? [])
     }
 
-    /// This address doesn't work. Try the next one, or give up after the last.
-    private func radioFailed() {
-        if isPlaying, radioAddress + 1 < radioAddresses.count {
-            radioAddress += 1
-            load(at: 0, autoplay: true)
-        } else {
-            radioAddress = 0
-            let name = current?.title ?? "this station"
+    // MARK: Radio connection
+    // The radio has a player of its own, made new for every connection. A clock looks at it
+    // once a second. Nothing here retries straight away, so a lost connection can't turn
+    // into a storm of new ones.
+
+    private func startRadio(_ station: Track) {
+        stopRadio()
+        radioRetries = 0
+        radioHasPlayed = false
+        startSongList(station)
+        radioClock = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                self?.radioTick()
+            }
+        }
+        connectRadio()
+    }
+
+    private func connectRadio() {
+        guard isRadio, isPlaying else { return }
+        let addresses = radioAddresses
+        guard !addresses.isEmpty, let url = URL(string: addresses[radioAddress % addresses.count]) else {
+            radioGaveUp()
+            return
+        }
+        dropRadioPlayer()
+        isRadioConnecting = true
+        radioLastTime = 0
+        radioSecondsStuck = 0
+        radioSecondsPlayed = 0
+
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+        } catch {
             pause()
-            errorMessage = "Can't play \"\(name)\" right now. Check your internet connection and try again."
+            errorMessage = "The iPhone's sound is in use by another app. Try again in a moment."
+            return
+        }
+
+        let item = AVPlayerItem(url: url)
+        let reader = RadioReader { [weak self] text in self?.streamSaid(text) }
+        let output = AVPlayerItemMetadataOutput(identifiers: nil)
+        // Song names arrive on a queue of their own, never the one that draws the screen.
+        output.setDelegate(reader, queue: radioQueue)
+        item.add(output)
+        radioReader = reader
+
+        let fresh = AVPlayer(playerItem: item)
+        radioPlayer = fresh
+        radioWatcher = item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] status in
+                guard let self, let item, status == .failed,
+                      item === self.radioPlayer?.currentItem else { return }
+                self.radioLost()
+            }
+        fresh.play()
+        updateLockScreen()
+    }
+
+    private func radioTick() {
+        guard isRadio, isPlaying else { return }
+        if case .at(let date) = sleep, Date() >= date {
+            setSleep(.off)
+            pause()
+            return
+        }
+        // No player means it's waiting to try again.
+        guard let radioPlayer else { return }
+        let now = radioPlayer.currentTime().seconds
+        if now.isFinite, abs(now - radioLastTime) > 0.2 {
+            radioLastTime = now
+            radioSecondsStuck = 0
+            radioSecondsPlayed += 1
+            radioHasPlayed = true
+            if isRadioConnecting {
+                isRadioConnecting = false
+                updateLockScreen()
+            }
+            // It has settled, so a later drop gets the full number of tries again.
+            if radioSecondsPlayed == 20 { radioRetries = 0 }
+        } else {
+            radioSecondsStuck += 1
+            if radioSecondsStuck == 3, !isRadioConnecting { isRadioConnecting = true }
+            // Silent for 15 seconds: the connection is dead, even if nothing said so.
+            if radioSecondsStuck >= 15 { radioLost() }
         }
     }
 
-    private func stopRadioTasks() {
-        radioTimer?.cancel()
-        songListTask?.cancel()
+    /// The connection dropped. Wait a little, then try again, a few times at most.
+    private func radioLost() {
+        guard isRadio, isPlaying else { return }
+        dropRadioPlayer()
         coverTask?.cancel()
-        radioReader = nil
         radioSong = nil
         radioCover = nil
+        radioRetries += 1
+        // A station that never started gets one more try. One that was playing gets more patience.
+        let limit = radioHasPlayed ? 6 : max(radioAddresses.count - 1, 1)
+        guard radioRetries <= limit else {
+            radioGaveUp()
+            return
+        }
+        // Only move to a spare address if this one gave no sound at all.
+        if radioSecondsPlayed == 0 { radioAddress += 1 }
+        isRadioConnecting = true
+        updateLockScreen()
+        let wait = Double(min(radioRetries * 2, 10))
+        radioRetry?.cancel()
+        radioRetry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+            self?.connectRadio()
+        }
     }
 
-    private func startRadioTasks(_ station: Track) {
-        // Some addresses never answer. Don't wait for ever.
-        radioTimer = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(15))
-            guard !Task.isCancelled, let self, self.isRadio, self.isPlaying, self.pendingSeek != nil else { return }
-            self.radioFailed()
-        }
+    private func radioGaveUp() {
+        let name = current?.title ?? "this station"
+        let wasPlaying = radioHasPlayed
+        pause()
+        errorMessage = wasPlaying
+            ? "Lost the connection to \"\(name)\". Tap the station to try again."
+            : "Can't play \"\(name)\" right now. Check your internet connection and try again."
+    }
+
+    /// Stops everything to do with the radio.
+    private func stopRadio() {
+        radioClock?.cancel()
+        radioClock = nil
+        radioRetry?.cancel()
+        radioRetry = nil
+        songListTask?.cancel()
+        coverTask?.cancel()
+        dropRadioPlayer()
+        radioSong = nil
+        radioCover = nil
+        if isRadioConnecting { isRadioConnecting = false }
+    }
+
+    private func dropRadioPlayer() {
+        radioWatcher = nil
+        radioReader = nil
+        guard let old = radioPlayer else { return }
+        radioPlayer = nil
+        old.pause()
+        // Closing a broken connection can take a long time. Doing it in the background
+        // means the screen never has to wait for it.
+        let box = OldPlayer(old)
+        DispatchQueue.global(qos: .utility).async { box.close() }
+    }
+
+    private func startSongList(_ station: Track) {
         guard station.id == Station.voxFMID else { return }
         songListTask = Task { [weak self] in
             while !Task.isCancelled {
                 if let list = await VoxSongs.load(), !Task.isCancelled {
                     self?.useSongList(list)
                 }
-                try? await Task.sleep(for: .seconds(40))
+                do { try await Task.sleep(for: .seconds(40)) } catch { return }
             }
         }
     }
 
     private func useSongList(_ list: VoxSongs) {
         guard isRadio else { return }
-        if !list.recent.isEmpty { recentSongs = list.recent }
+        // The same song must never be listed twice: that can upset the list on screen.
+        var seen = Set<String>()
+        let songs = list.recent.filter { seen.insert($0.id).inserted }
+        if !songs.isEmpty { recentSongs = Array(songs.prefix(30)) }
         if !streamNamesSongs { showSong(list.current) }
     }
 
     /// The stream says "Artist - Title", or its own name between songs.
     private func streamSaid(_ text: String) {
-        guard isRadio, let station = current else { return }
+        guard isRadio, isPlaying, let station = current else { return }
         let parts = text.components(separatedBy: " - ").map { $0.trimmingCharacters(in: .whitespaces) }
         let isSong = parts.count >= 2 && !parts[0].isEmpty && !parts[1].isEmpty
             && !text.lowercased().hasPrefix(station.title.lowercased())
@@ -254,16 +398,6 @@ final class Player: ObservableObject {
             guard !Task.isCancelled, let self, self.radioSong == song.name else { return }
             self.radioCover = name
             self.updateLockScreen()
-        }
-    }
-
-    /// The station stopped sending, or the phone changed network. Connect again,
-    /// unless it only just connected, so it can't go round and round.
-    private func reconnectRadio() {
-        if isPlaying, clock.time > 5 {
-            load(at: 0, autoplay: true)
-        } else {
-            pause()
         }
     }
 
@@ -327,8 +461,31 @@ final class Player: ObservableObject {
         if let data = try? JSONEncoder().encode(episodes) { settings.set(data, forKey: "episodes") }
     }
 
+    /// The radio doesn't use the main player at all.
+    private func loadRadio(_ station: Track, autoplay: Bool) {
+        if sleep == .endOfChapter { setSleep(.off) }
+        chapterTask?.cancel()
+        chapters = []
+        itemWatcher = nil
+        pendingSeek = nil
+        player.pause()
+        if player.currentItem != nil { player.replaceCurrentItem(with: nil) }
+        clock.time = 0
+        clock.duration = 0
+        isPlaying = autoplay
+        updateButtons()
+        saveSession()
+        if autoplay { startRadio(station) } else { stopRadio() }
+        updateLockScreen()
+    }
+
     private func load(at time: Double, autoplay: Bool) {
         guard let track = current else { return }
+        if track.isLive == true {
+            loadRadio(track, autoplay: autoplay)
+            return
+        }
+        stopRadio()
         if sleep == .endOfChapter { setSleep(.off) }
         chapterTask?.cancel()
         chapters = []
@@ -338,23 +495,10 @@ final class Player: ObservableObject {
         isPlaying = autoplay
 
         // Exact timing means reading the whole file, so only do that for files on this device.
-        var url = track.url
-        if isRadio, radioAddresses.indices.contains(radioAddress),
-           let address = URL(string: radioAddresses[radioAddress]) {
-            url = address
-        }
+        let url = track.url
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: url.isFileURL])
         let item = AVPlayerItem(asset: asset)
         item.audioTimePitchAlgorithm = .timeDomain
-        stopRadioTasks()
-        if isRadio {
-            startRadioTasks(track)
-            let reader = RadioReader { [weak self] text in self?.streamSaid(text) }
-            let output = AVPlayerItemMetadataOutput(identifiers: nil)
-            output.setDelegate(reader, queue: .main)
-            item.add(output)
-            radioReader = reader
-        }
         itemWatcher = item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] status in self?.itemChanged(status) }
@@ -384,10 +528,6 @@ final class Player: ObservableObject {
             if isPlaying { startAudio() }
             updateLockScreen()
         case .failed:
-            if isRadio {
-                radioFailed()
-                return
-            }
             isPlaying = false
             pendingSeek = nil
             let name = current?.title ?? "this file"
@@ -406,9 +546,9 @@ final class Player: ObservableObject {
 
     func resume() {
         guard current != nil else { return }
-        if isRadio, !isPlaying {
+        if isRadio {
             // Join the live programme again, not the place it was paused.
-            load(at: 0, autoplay: true)
+            if !isPlaying { load(at: 0, autoplay: true) }
             return
         }
         isPlaying = true
@@ -425,10 +565,7 @@ final class Player: ObservableObject {
         isPlaying = false
         if isRadio {
             // Let go of the stream, so it stops using data.
-            itemWatcher = nil
-            pendingSeek = nil
-            stopRadioTasks()
-            player.replaceCurrentItem(with: nil)
+            stopRadio()
         }
         saveState()
         updateLockScreen()
@@ -585,7 +722,7 @@ final class Player: ObservableObject {
 
     private func clear() {
         player.pause()
-        stopRadioTasks()
+        stopRadio()
         player.replaceCurrentItem(with: nil)
         itemWatcher = nil
         chapterTask?.cancel()
@@ -632,7 +769,7 @@ final class Player: ObservableObject {
     }
 
     private func tick() {
-        guard isPlaying, pendingSeek == nil else { return }
+        guard isPlaying, pendingSeek == nil, !isRadio else { return }
         let now = player.currentTime().seconds
         guard now.isFinite else { return }
         clock.time = now
@@ -652,10 +789,7 @@ final class Player: ObservableObject {
         let stopNow = sleep == .endOfChapter
         if stopNow { setSleep(.off) }
 
-        if isRadio {
-            reconnectRadio()
-            return
-        }
+        guard !isRadio else { return }
         if isPodcast {
             if let current { setPlayed([current.id], true) }
             if let episode = upNext.first {
@@ -692,18 +826,21 @@ final class Player: ObservableObject {
         center.publisher(for: .AVPlayerItemDidPlayToEndTime)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
-                guard let self, let item = note.object as? AVPlayerItem,
-                      item === self.player.currentItem else { return }
-                self.trackEnded()
+                guard let self, let item = note.object as? AVPlayerItem else { return }
+                if item === self.radioPlayer?.currentItem {
+                    self.radioLost()
+                } else if item === self.player.currentItem {
+                    self.trackEnded()
+                }
             }
             .store(in: &watchers)
 
         center.publisher(for: .AVPlayerItemFailedToPlayToEndTime)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
-                guard let self, self.isRadio, let item = note.object as? AVPlayerItem,
-                      item === self.player.currentItem else { return }
-                self.reconnectRadio()
+                guard let self, let item = note.object as? AVPlayerItem,
+                      item === self.radioPlayer?.currentItem else { return }
+                self.radioLost()
             }
             .store(in: &watchers)
 
@@ -829,7 +966,8 @@ final class Player: ObservableObject {
         episodes.merge(savedEpisodes) { _, new in new }
         writeEpisodes()
         if upNext.isEmpty {
-            upNext = savedUpNext.filter { $0.id != current?.id }
+            // Only podcast episodes with a web address belong here.
+            upNext = savedUpNext.filter { $0.id != current?.id && $0.id.hasPrefix("podcast:") && isWebAddress($0.streamURL) }
             updateUpNext()
         }
     }
@@ -905,6 +1043,18 @@ final class Player: ObservableObject {
             info[MPMediaItemPropertyArtwork] = lockScreenArtwork(image)
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
+
+/// Takes a finished radio player to a background thread, to be closed there.
+private final class OldPlayer: @unchecked Sendable {
+    private var player: AVPlayer?
+
+    init(_ player: AVPlayer) { self.player = player }
+
+    func close() {
+        player?.replaceCurrentItem(with: nil)
+        player = nil
     }
 }
 

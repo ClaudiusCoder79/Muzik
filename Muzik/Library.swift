@@ -4,7 +4,10 @@ import Foundation
 @MainActor
 final class Library: ObservableObject {
     @Published private(set) var tracks: [Track] = []
+    /// Songs that aren't in an album: no album tag, and not inside an album's folder.
     @Published private(set) var songs: [Track] = []
+    /// Every song, for choosing what goes in a playlist.
+    @Published private(set) var allSongs: [Track] = []
     @Published private(set) var albums: [MediaGroup] = []
     @Published private(set) var books: [MediaGroup] = []
     @Published private(set) var status: String?
@@ -88,9 +91,14 @@ final class Library: ObservableObject {
         byID = Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         // Books keep the same identity when renamed, so your place isn't lost.
         let fileAlbums = Dictionary(files.map { ($0.id, $0.album) }, uniquingKeysWith: { first, _ in first })
-        songs = tracks.filter { !$0.isBook }
+        let music = tracks.filter { !$0.isBook }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        albums = Self.group(tracks.filter { !$0.isBook }, isBook: false, fileAlbums: fileAlbums)
+        func isLoose(_ track: Track) -> Bool {
+            track.album.isEmpty && ["", Folders.music].contains(track.folder)
+        }
+        allSongs = music
+        songs = music.filter(isLoose)
+        albums = Self.group(music.filter { !isLoose($0) }, isBook: false, fileAlbums: fileAlbums)
         books = Self.group(tracks.filter { $0.isBook }, isBook: true, fileAlbums: fileAlbums)
     }
 
@@ -184,6 +192,8 @@ final class Library: ObservableObject {
         }
     }
 
+    var hasNoMusic: Bool { albums.isEmpty && songs.isEmpty }
+
     func group(containing id: String?) -> MediaGroup? {
         guard let id else { return nil }
         return (albums + books).first { group in group.tracks.contains { $0.id == id } }
@@ -220,7 +230,13 @@ final class Library: ObservableObject {
             guard name.range(of: "^[0-9a-f]+\\.jpg$", options: .regularExpression) != nil else { continue }
             try? data.write(to: Folders.artwork.appendingPathComponent(name), options: .atomic)
         }
-        edits.merge(saved) { _, new in new }
+        for (id, savedEdit) in saved {
+            var edit = savedEdit
+            if let name = edit.artwork, name.range(of: "^[0-9a-f]+\\.jpg$", options: .regularExpression) == nil {
+                edit.artwork = nil
+            }
+            edits[id] = edit
+        }
         saveEdits()
         rebuild()
     }
@@ -280,6 +296,9 @@ final class Library: ObservableObject {
                                            title: track.title, artist: track.artist, ids: [track.id]))
                 }
             }
+        }
+        for track in songs where track.artwork == nil && !track.artist.isEmpty {
+            jobs.append(ArtworkJob(key: track.id, kind: .song, title: track.title, artist: track.artist, ids: [track.id]))
         }
         return jobs
     }
@@ -349,6 +368,12 @@ final class Library: ObservableObject {
     func delete(_ items: [Track]) async {
         var failed = 0
         for track in items {
+            // Only ever delete a file of the user's own, inside Muzik's folder.
+            let home = Folders.documents.standardizedFileURL.path + "/"
+            guard track.streamURL == nil, track.url.standardizedFileURL.path.hasPrefix(home) else {
+                failed += 1
+                continue
+            }
             do {
                 try FileManager.default.removeItem(at: track.url)
                 edits[track.id] = nil

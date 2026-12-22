@@ -50,6 +50,7 @@ enum ArtworkSearch {
 
     /// Downloads a page or picture. Nil means it doesn't exist.
     static func fetch(_ url: URL) async throws -> Data? {
+        guard isWebAddress(url.absoluteString) else { return nil }
         // These free services ask for no more than about one request a second.
         try await Task.sleep(for: .seconds(1.1))
         var request = URLRequest(url: url, timeoutInterval: 30)

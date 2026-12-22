@@ -114,7 +114,7 @@ struct LibraryTab: View {
 
     @ViewBuilder
     private var content: some View {
-        if (isBooks ? library.books : library.albums).isEmpty, show != .playlists {
+        if isBooks ? library.books.isEmpty : library.hasNoMusic, show != .playlists {
             ScrollView {
                 EmptyLibrary(isBooks: isBooks, status: library.status)
                     .containerRelativeFrame(.vertical)
@@ -133,6 +133,10 @@ struct LibraryTab: View {
             VStack(alignment: .leading, spacing: 16) {
                 if !isBooks { songPicker }
                 scanStatus
+                if !isBooks, library.albums.isEmpty {
+                    Text("No albums yet. Songs that aren't in an album are under Songs.")
+                        .foregroundStyle(.secondary)
+                }
                 LazyVGrid(columns: columns, spacing: isList ? 10 : 20) {
                     ForEach(collections) { item in
                         if isSelecting {
@@ -258,6 +262,10 @@ struct LibraryTab: View {
                     Label("Shuffle all", systemImage: "shuffle")
                 }
                 .disabled(songs.isEmpty)
+                if library.songs.isEmpty {
+                    Text("Songs that aren't in an album show here. Albums keep their own songs.")
+                        .foregroundStyle(.secondary)
+                }
             }
             .listRowSeparator(.hidden)
             ForEach(songs) { song in

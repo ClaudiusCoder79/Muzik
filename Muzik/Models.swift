@@ -132,7 +132,19 @@ enum Folders {
         for folder in folders {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
+        // Downloaded episodes can be downloaded again, so they stay out of the iPhone's backups.
+        var skipBackup = URLResourceValues()
+        skipBackup.isExcludedFromBackup = true
+        var downloads = episodes
+        try? downloads.setResourceValues(skipBackup)
     }
+}
+
+/// True for ordinary web addresses only. Anything that comes from outside the app
+/// (a backup, a podcast feed, the clipboard) is checked with this before it's opened.
+func isWebAddress(_ text: String?) -> Bool {
+    guard let text, let scheme = URL(string: text)?.scheme?.lowercased() else { return false }
+    return scheme == "http" || scheme == "https"
 }
 
 /// 75 -> "1:15", 3675 -> "1:01:15"

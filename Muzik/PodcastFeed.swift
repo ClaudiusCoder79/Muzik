@@ -47,6 +47,8 @@ final class FeedReader: NSObject, XMLParserDelegate {
         let reader = FeedReader(address: address)
         let parser = XMLParser(data: data)
         parser.delegate = reader
+        // Never let a feed pull in other files or addresses.
+        parser.shouldResolveExternalEntities = false
         // A small mistake late in a feed shouldn't lose the episodes already read.
         _ = parser.parse()
         guard let title = reader.channel["title"], !reader.episodes.isEmpty else { return nil }

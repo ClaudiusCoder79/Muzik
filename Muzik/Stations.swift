@@ -59,7 +59,9 @@ final class StationStore: ObservableObject {
     }
 
     func add(_ station: Station) {
-        guard !contains(station) else { return }
+        var station = station
+        station.addresses = station.addresses.filter { isWebAddress($0) }
+        guard !station.addresses.isEmpty, !contains(station) else { return }
         stations.append(station)
         save()
         findLogos()
@@ -89,8 +91,11 @@ final class StationStore: ObservableObject {
 
     /// Adds the stations in a backup. Their pictures are found again.
     func restore(_ saved: [Station]) {
-        for var station in saved where !contains(station) {
+        for var station in saved {
+            station.addresses = station.addresses.filter { isWebAddress($0) }
+            guard !station.addresses.isEmpty, !contains(station) else { continue }
             station.artwork = nil
+            if !isWebAddress(station.logo) { station.logo = nil }
             stations.append(station)
         }
         save()
