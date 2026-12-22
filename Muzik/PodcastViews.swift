@@ -26,7 +26,11 @@ struct PodcastsTab: View {
     @State private var isAdding = false
     @State private var showSettings = false
 
-    private let columns = [GridItem(.adaptive(minimum: 105), spacing: 10, alignment: .top)]
+    @AppStorage("listPodcasts") private var isList = false
+
+    private var columns: [GridItem] {
+        isList ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum: 105), spacing: 10, alignment: .top)]
+    }
 
     var body: some View {
         NavigationStack {
@@ -35,6 +39,9 @@ struct PodcastsTab: View {
                 .navigationDestination(for: String.self) { PodcastView(id: $0) }
                 .refreshable { await podcasts.refresh() }
                 .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        if section == .shows, !podcasts.podcasts.isEmpty { LayoutButton(isList: $isList) }
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { isAdding = true } label: { Label("Add podcast", systemImage: "plus") }
                     }
@@ -44,7 +51,7 @@ struct PodcastsTab: View {
                 }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if player.current != nil { MiniPlayer(open: openPlayer) }
+            if player.showsBar { MiniPlayer(open: openPlayer) }
         }
         .sheet(isPresented: $isAdding) { AddPodcastView() }
         .sheet(isPresented: $showSettings) { SettingsView() }
@@ -67,7 +74,9 @@ struct PodcastsTab: View {
                     picker
                     LazyVGrid(columns: columns, spacing: 10) {
                         ForEach(podcasts.podcasts) { show in
-                            NavigationLink(value: show.id) { tile(show) }
+                            NavigationLink(value: show.id) {
+                                if isList { line(show) } else { tile(show) }
+                            }
                                 .buttonStyle(.plain)
                         }
                     }
@@ -95,6 +104,28 @@ struct PodcastsTab: View {
             ForEach(PodcastSection.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }
         .pickerStyle(.segmented)
+    }
+
+    private func line(_ show: Podcast) -> some View {
+        let count = newEpisodes(show).count
+        return HStack(spacing: 14) {
+            ArtworkView(name: show.artwork, corner: 8).frame(width: 60, height: 60)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(show.title).font(.body.weight(.semibold)).lineLimit(2)
+                Text(show.author).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if count > 0 {
+                Text("\(count)")
+                    .font(.caption.bold().monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.brand, in: Capsule())
+                    .accessibilityLabel("\(count) new")
+            }
+        }
+        .contentShape(Rectangle())
     }
 
     private func tile(_ show: Podcast) -> some View {

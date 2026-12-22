@@ -38,7 +38,15 @@ struct MiniPlayer: View {
             }
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
 
-            if !player.isRadio {
+            if !player.isPlaying {
+                Button { player.close() } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Close player")
+            } else if !player.isRadio {
                 Button { player.isSpoken ? player.skip(30) : player.next() } label: {
                     Image(systemName: player.isSpoken ? "goforward.30" : "forward.fill")
                         .font(.title3)

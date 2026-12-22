@@ -70,6 +70,11 @@ final class StationStore: ObservableObject {
         save()
     }
 
+    func remove(_ id: String) {
+        stations.removeAll { $0.id == id }
+        save()
+    }
+
     /// Puts the stations in a new order.
     func reorder(_ ids: [String]) {
         stations = ids.compactMap { id in stations.first { $0.id == id } }

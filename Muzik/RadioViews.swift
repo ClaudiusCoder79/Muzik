@@ -7,43 +7,83 @@ struct RadioTab: View {
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var stations: StationStore
     @State private var isAdding = false
+    @AppStorage("listRadio") private var isList = true
+
+    private let columns = [GridItem(.adaptive(minimum: 150), spacing: 16, alignment: .top)]
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("My stations") {
-                    ForEach(stations.stations) { station in
-                        StationRow(station: station)
-                    }
-                    .onDelete { stations.remove(at: $0) }
-                    .onMove { source, destination in
-                        var order = stations.stations.map(\.id)
-                        order.move(fromOffsets: source, toOffset: destination)
-                        stations.reorder(order)
-                    }
-                    if stations.stations.isEmpty {
-                        Button("Bring back the first stations") { stations.addStarters() }
-                    }
-                }
-                if player.isRadio, !player.recentSongs.isEmpty {
-                    Section("Recently played on " + (player.current?.title ?? "")) {
-                        ForEach(player.recentSongs) { SongRow(song: $0) }
-                    }
-                }
+            Group {
+                if isList { list } else { tiles }
             }
-            .listStyle(.plain)
             .navigationTitle("Radio")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { EditButton() }
+                ToolbarItem(placement: .topBarLeading) { LayoutButton(isList: $isList) }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if isList { EditButton() }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { isAdding = true } label: { Label("Add station", systemImage: "plus") }
                 }
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if player.current != nil { MiniPlayer(open: openPlayer) }
+            if player.showsBar { MiniPlayer(open: openPlayer) }
         }
         .sheet(isPresented: $isAdding) { AddStationView() }
+    }
+
+    private var list: some View {
+        List {
+            Section("My stations") {
+                ForEach(stations.stations) { station in
+                    StationRow(station: station)
+                }
+                .onDelete { stations.remove(at: $0) }
+                .onMove { source, destination in
+                    var order = stations.stations.map(\.id)
+                    order.move(fromOffsets: source, toOffset: destination)
+                    stations.reorder(order)
+                }
+                if stations.stations.isEmpty {
+                    Button("Bring back the first stations") { stations.addStarters() }
+                }
+            }
+            if player.isRadio, !player.recentSongs.isEmpty {
+                Section("Recently played on " + (player.current?.title ?? "")) {
+                    ForEach(player.recentSongs) { SongRow(song: $0) }
+                }
+            }
+        }
+        .listStyle(.plain)
+    }
+
+    private var tiles: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                LazyVGrid(columns: columns, spacing: 20) {
+                    ForEach(stations.stations) { station in
+                        StationTile(station: station)
+                            .contextMenu {
+                                Button(role: .destructive) { stations.remove(station.id) } label: {
+                                    Label("Remove station", systemImage: "trash")
+                                }
+                            }
+                    }
+                }
+                if stations.stations.isEmpty {
+                    Button("Bring back the first stations") { stations.addStarters() }
+                }
+                if player.isRadio, !player.recentSongs.isEmpty {
+                    Text("Recently played on " + (player.current?.title ?? ""))
+                        .font(.headline)
+                        .padding(.top, 12)
+                    ForEach(player.recentSongs) { SongRow(song: $0) }
+                }
+            }
+            .padding(.horizontal)
+            .padding(.bottom)
+        }
     }
 }
 
@@ -75,6 +115,43 @@ struct StationRow: View {
                 Image(systemName: isOn ? "stop.circle.fill" : "play.circle")
                     .font(.system(size: 32, weight: .light))
                     .foregroundStyle(Color.brand)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(isOn ? "Stops" : "Plays")
+    }
+}
+
+struct StationTile: View {
+    let station: Station
+    @EnvironmentObject private var player: Player
+
+    private var isCurrent: Bool { player.isRadio && player.current?.id == station.id }
+    private var isOn: Bool { isCurrent && player.isPlaying }
+
+    var body: some View {
+        Button {
+            if isCurrent { player.togglePlay() } else { player.playRadio(station.track) }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                ArtworkView(name: station.artwork)
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: isOn ? "stop.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 36))
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(Color.white, Color.brand)
+                            .shadow(radius: 3)
+                            .padding(8)
+                    }
+                Text(station.name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isCurrent ? Color.brand : Color.primary)
+                    .lineLimit(1)
+                Text(isOn ? (player.radioSong ?? "Playing live") : "Live radio")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             .contentShape(Rectangle())
         }

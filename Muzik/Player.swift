@@ -51,6 +51,8 @@ final class Player: ObservableObject {
 
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
     var isBook: Bool { bookID != nil }
+    /// The bar goes away when the radio is stopped, or when it's closed.
+    var showsBar: Bool { current != nil && (isPlaying || !isRadio) }
     var isRadio: Bool { current?.isLive == true }
     var isVideo: Bool { current?.isVideo == true }
     /// Books and podcasts get skip buttons and speed.
@@ -572,7 +574,18 @@ final class Player: ObservableObject {
     func forget(_ tracks: [Track]) {
         let ids = Set(tracks.map(\.id))
         guard queue.contains(where: { ids.contains($0.id) }) else { return }
+        clear()
+    }
+
+    /// Stops and puts the player away. Your place in a book or episode is kept.
+    func close() {
+        saveState()
+        clear()
+    }
+
+    private func clear() {
         player.pause()
+        stopRadioTasks()
         player.replaceCurrentItem(with: nil)
         itemWatcher = nil
         chapterTask?.cancel()

@@ -72,8 +72,13 @@ struct LibraryTab: View {
     @State private var toDelete: [MediaGroup] = []
     @State private var confirmDelete = false
     @State private var isImporting = false
+    @AppStorage("listMusic") private var listMusic = false
+    @AppStorage("listBooks") private var listBooks = false
 
-    private let columns = [GridItem(.adaptive(minimum: 150), spacing: 16, alignment: .top)]
+    private var isList: Bool { isBooks ? listBooks : listMusic }
+    private var columns: [GridItem] {
+        isList ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum: 150), spacing: 16, alignment: .top)]
+    }
 
     var body: some View {
         NavigationStack {
@@ -97,7 +102,7 @@ struct LibraryTab: View {
                 }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if player.current != nil { MiniPlayer(open: openPlayer) }
+            if player.showsBar { MiniPlayer(open: openPlayer) }
         }
         .fileImporter(isPresented: $isImporting, allowedContentTypes: [.audio, .folder],
                       allowsMultipleSelection: true) { result in
@@ -128,17 +133,19 @@ struct LibraryTab: View {
             VStack(alignment: .leading, spacing: 16) {
                 if !isBooks { songPicker }
                 scanStatus
-                LazyVGrid(columns: columns, spacing: 20) {
+                LazyVGrid(columns: columns, spacing: isList ? 10 : 20) {
                     ForEach(collections) { item in
                         if isSelecting {
                             Button { toggle(item.id) } label: {
-                                CollectionTile(item: item)
-                                    .overlay(alignment: .topTrailing) { checkmark(chosen.contains(item.id)) }
+                                cell(item)
+                                    .overlay(alignment: isList ? .trailing : .topTrailing) {
+                                        checkmark(chosen.contains(item.id))
+                                    }
                             }
                             .buttonStyle(.plain)
                             .accessibilityAddTraits(chosen.contains(item.id) ? .isSelected : [])
                         } else {
-                            NavigationLink(value: item) { CollectionTile(item: item) }
+                            NavigationLink(value: item) { cell(item) }
                                 .buttonStyle(.plain)
                                 .contextMenu {
                                     Button(role: .destructive) { ask([item]) } label: {
@@ -168,11 +175,22 @@ struct LibraryTab: View {
                 Button("Done") { stopSelecting() }
             }
         } else {
+            ToolbarItem(placement: .topBarLeading) {
+                // Songs and playlists are always lists.
+                if isBooks || show == .albums {
+                    LayoutButton(isList: isBooks ? $listBooks : $listMusic)
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button { isImporting = true } label: { Label("Add files", systemImage: "plus") }
             }
             ToolbarItem(placement: .topBarTrailing) { optionsMenu }
         }
+    }
+
+    @ViewBuilder
+    private func cell(_ item: MediaGroup) -> some View {
+        if isList { CollectionRow(item: item) } else { CollectionTile(item: item) }
     }
 
     private var optionsMenu: some View {
@@ -196,8 +214,8 @@ struct LibraryTab: View {
         Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
             .font(.title2)
             .symbolRenderingMode(.palette)
-            .foregroundStyle(Color.white, isChosen ? Color.brand : Color.white)
-            .shadow(radius: 3)
+            .foregroundStyle(isList && !isChosen ? Color.secondary : Color.white, isChosen ? Color.brand : (isList ? Color.secondary : Color.white))
+            .shadow(radius: isList ? 0 : 3)
             .padding(8)
     }
 
@@ -359,6 +377,48 @@ struct CollectionTile: View {
             }
         }
         .contentShape(Rectangle())
+    }
+}
+
+/// The same album or book as one line.
+struct CollectionRow: View {
+    let item: MediaGroup
+    @EnvironmentObject private var player: Player
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ArtworkView(name: item.artwork, isBook: item.isBook, corner: 8).frame(width: 60, height: 60)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title).font(.body.weight(.semibold)).lineLimit(1)
+                if !item.artist.isEmpty {
+                    Text(item.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if item.isBook, let fraction = player.fraction(of: item) {
+                    ProgressView(value: fraction).accessibilityLabel("Listened")
+                } else {
+                    Text(details).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+    }
+
+    private var details: String {
+        let length = lengthText(item.duration)
+        if item.isBook { return length }
+        return (item.tracks.count == 1 ? "1 song" : "\(item.tracks.count) songs") + " · " + length
+    }
+}
+
+/// Switches between tiles and a list.
+struct LayoutButton: View {
+    @Binding var isList: Bool
+
+    var body: some View {
+        Button { isList.toggle() } label: {
+            Label(isList ? "Show as tiles" : "Show as a list", systemImage: isList ? "square.grid.2x2" : "list.bullet")
+        }
     }
 }
 
