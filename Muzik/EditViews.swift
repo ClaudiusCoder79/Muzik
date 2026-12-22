@@ -129,11 +129,14 @@ struct GroupEditor: View {
         let newArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         // If every song has the same artist, change that too.
         let hasOneArtist = Set(group.tracks.map(\.artist)).count == 1
+        // Also fills in the album artist on songs where it was missing.
+        let artistChanged = newArtist != group.artist
+        let isMixed = Set(group.tracks.map(\.albumArtist)).count > 1
         library.edit(group.tracks.map(\.id)) { edit in
             if newTitle != group.title { edit.album = newTitle }
-            if newArtist != group.artist {
+            if artistChanged || isMixed {
                 edit.albumArtist = newArtist
-                if hasOneArtist { edit.artist = newArtist }
+                if hasOneArtist, artistChanged { edit.artist = newArtist }
             }
         }
         dismiss()

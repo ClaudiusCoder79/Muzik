@@ -87,6 +87,7 @@ final class Library: ObservableObject {
 
     private static func group(_ tracks: [Track], isBook: Bool, fileAlbums: [String: String]) -> [MediaGroup] {
         let topFolders = ["", Folders.music, Folders.books]
+        let musicKeys = isBook ? [:] : albumKeys(tracks)
         let groups = Dictionary(grouping: tracks) { track -> String in
             let isLoose = topFolders.contains(track.folder)
             if isBook {
@@ -96,7 +97,7 @@ final class Library: ObservableObject {
                 return album.isEmpty ? "file:" + track.id : "album:" + album
             }
             if track.album.isEmpty { return "folder:" + track.folder }
-            return "album:" + track.album + "|" + (track.albumArtist.isEmpty ? track.folder : track.albumArtist)
+            return musicKeys[track.id] ?? "album:" + track.album
         }
 
         return groups.compactMap { key, members -> MediaGroup? in
@@ -107,7 +108,7 @@ final class Library: ObservableObject {
             if title.isEmpty { title = isBook ? first.title : "Other songs" }
 
             let artists = Set(members.map(\.artist).filter { !$0.isEmpty })
-            var artist = first.albumArtist
+            var artist = members.first { !$0.albumArtist.isEmpty }?.albumArtist ?? ""
             if artist.isEmpty { artist = artists.count > 1 ? "Various artists" : (artists.first ?? "") }
 
             return MediaGroup(id: key, title: title, artist: artist,
@@ -117,13 +118,58 @@ final class Library: ObservableObject {
         .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 
+    /// Decides which album each song belongs to.
+    /// Songs in one folder with the same album name always stay together, even if
+    /// only some of them have the "album artist" tag filled in.
+    private static func albumKeys(_ tracks: [Track]) -> [String: String] {
+        let looseFolders = ["", Folders.music]
+        let tagged = tracks.filter { !$0.album.isEmpty }
+        let sameAlbum = Dictionary(grouping: tagged) { $0.folder + "|" + $0.album.lowercased() }
+        var keys: [String: String] = [:]
+
+        for members in sameAlbum.values {
+            guard let first = members.first else { continue }
+            let start = "album:" + first.album.lowercased() + "|"
+            let albumArtists = Set(members.map { $0.albumArtist.lowercased() }.filter { !$0.isEmpty })
+            let artists = Set(members.map { $0.artist.lowercased() }.filter { !$0.isEmpty })
+
+            if looseFolders.contains(first.folder), !albumArtists.isEmpty {
+                // Loose files: two artists can both have a "Greatest Hits" here.
+                for track in members {
+                    let albumArtist = track.albumArtist.lowercased()
+                    let artist = track.artist.lowercased()
+                    if !albumArtist.isEmpty {
+                        keys[track.id] = start + albumArtist
+                    } else if albumArtists.contains(artist) {
+                        keys[track.id] = start + artist
+                    } else {
+                        keys[track.id] = start + "folder:" + track.folder
+                    }
+                }
+                continue
+            }
+
+            // The same album in two folders (CD 1 and CD 2) is joined by its artist.
+            var owner = "folder:" + first.folder
+            if let name = albumArtists.sorted().first {
+                owner = name
+            } else if artists.count == 1, let name = artists.first {
+                owner = name
+            }
+            for track in members { keys[track.id] = start + owner }
+        }
+        return keys
+    }
+
     /// Uses track numbers when they make sense, otherwise the file names.
     private static func inOrder(_ tracks: [Track]) -> [Track] {
-        let numbers = Set(tracks.map { $0.discNumber * 10_000 + $0.trackNumber })
+        // No disc number means disc 1.
+        func disc(_ track: Track) -> Int { max(1, track.discNumber) }
+        let numbers = Set(tracks.map { disc($0) * 10_000 + $0.trackNumber })
         let numbersAreGood = numbers.count == tracks.count && tracks.allSatisfy { $0.trackNumber > 0 }
         return tracks.sorted {
             if numbersAreGood {
-                return ($0.discNumber, $0.trackNumber) < ($1.discNumber, $1.trackNumber)
+                return (disc($0), $0.trackNumber) < (disc($1), $1.trackNumber)
             }
             return $0.id.localizedStandardCompare($1.id) == .orderedAscending
         }
