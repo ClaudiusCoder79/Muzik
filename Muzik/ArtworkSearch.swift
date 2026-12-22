@@ -24,6 +24,20 @@ enum ArtworkSearch {
         return nil
     }
 
+    /// The cover for a book, using its tags, folder name and file name.
+    static func bestForBook(title: String, artist: String, names: [String]) async throws -> Data? {
+        for query in bookQueries(title: title, artist: artist, names: names) {
+            let found = try await search(.book, title: query, artist: "")
+            let ranked = found
+                .compactMap { item in score(item, for: query).map { (item: item, score: $0) } }
+                .sorted { $0.score > $1.score }
+            for match in ranked.prefix(2) {
+                if let data = try await fetch(match.item.full) { return data }
+            }
+        }
+        return nil
+    }
+
     static func search(_ kind: ArtworkKind, title: String, artist: String) async throws -> [CoverCandidate] {
         let title = words(title), artist = words(artist)
         guard !title.isEmpty else { return [] }
@@ -137,20 +151,92 @@ enum ArtworkSearch {
     private struct BookResults: Decodable { let docs: [Book] }
 
     private static func searchBooks(_ title: String, _ artist: String) async throws -> [CoverCandidate] {
-        var parts = ["title": title, "limit": "12", "fields": "title,author_name,cover_i"]
-        if !artist.isEmpty { parts["author"] = artist }
+        // One search over title and author copes with names in any order.
+        let parts = ["q": artist.isEmpty ? title : title + " " + artist,
+                     "limit": "20", "fields": "title,author_name,cover_i"]
         guard let url = address("https://openlibrary.org/search.json", parts),
               let data = try await fetch(url) else { return [] }
         return try JSONDecoder().decode(BookResults.self, from: data).docs.compactMap { book in
             guard let cover = book.cover, cover > 0,
                   let small = URL(string: "https://covers.openlibrary.org/b/id/\(cover)-M.jpg"),
-                  let full = URL(string: "https://covers.openlibrary.org/b/id/\(cover)-L.jpg") else { return nil }
+                  let full = URL(string: "https://covers.openlibrary.org/b/id/\(cover)-L.jpg?default=false") else { return nil }
             return CoverCandidate(title: book.title, artist: (book.authors ?? []).joined(separator: ", "),
                                   thumbnail: small, full: full)
         }
     }
 
+    /// What to search for, best guess first. "01 - Mróz_Kasacja (czyta K. Gosztyła)" becomes "mróz kasacja".
+    private static func bookQueries(title: String, artist: String, names: [String]) -> [String] {
+        var queries: [String] = []
+        func add(_ text: String) {
+            let query = words(text)
+            if query.count >= 3, !queries.contains(query) { queries.append(query) }
+        }
+        if !artist.isEmpty { add(tidyName(title) + " " + artist) }
+        for name in names {
+            let tidy = tidyName(name)
+            add(tidy)
+            // "Author - Series 2 - Title": try without the part in the middle.
+            let parts = tidy.components(separatedBy: " - ")
+            if parts.count > 2, let first = parts.first, let last = parts.last { add(first + " " + last) }
+            // Try without years and volume numbers.
+            add(remove(#"\b((tom|vol|volume|book|księga|ksiega)\s*\d+|(19|20)\d\d)\b"#, from: tidy))
+        }
+        add(tidyName(title))
+        return Array(queries.prefix(6))
+    }
+
+    /// Takes out track numbers, narrators, file types and similar extras.
+    private static func tidyName(_ name: String) -> String {
+        var text = name.precomposedStringWithCanonicalMapping
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: ".", with: " ")
+            .replacingOccurrences(of: "–", with: "-")
+        let extras = [
+            #"[\(\[][^\)\]]*[\)\]]"#,
+            #"\b(czyta|czytają|czytaja|lektor|read by|narrated by|narrator)\b.*$"#,
+            #"\b(audiobook|audio book|unabridged|abridged|mp3|m4b|m4a|flac|\d+ ?kbps)\b"#,
+            #"\b(cd|cz|część|czesc|part|disc|disk|rozdział|rozdzial|chapter)\s*\d+\b"#,
+            #"^\s*\d{1,3}\s*[- ]\s*"#,
+            #"(\s0\d{1,2}|\s-\s*\d{1,3})\s*$"#
+        ]
+        for pattern in extras { text = remove(pattern, from: text) }
+        return text
+    }
+
+    private static func remove(_ pattern: String, from text: String) -> String {
+        text.replacingOccurrences(of: pattern, with: " ", options: [.regularExpression, .caseInsensitive])
+    }
+
+    /// How well a book fits the searched words, or nil if it's probably a different book.
+    private static func score(_ item: CoverCandidate, for query: String) -> Double? {
+        let wanted = wordSet(query), title = wordSet(item.title)
+        let author = wordSet(item.artist).filter { $0.count >= 3 }
+        guard !title.isEmpty else { return nil }
+
+        let isMatch: Bool
+        if author.isDisjoint(with: wanted) {
+            // No author in the name, so be strict about the title.
+            isMatch = wanted.count >= 3 ? wanted.isSubset(of: title) : (wanted.count == 2 && wanted == title)
+        } else {
+            let rest = wanted.subtracting(author)
+            isMatch = !rest.isEmpty
+                && (rest.isSubset(of: title) || (title.isSubset(of: wanted) && !title.isDisjoint(with: rest)))
+        }
+        guard isMatch else { return nil }
+        return Double(title.intersection(wanted).count) - 0.1 * Double(title.subtracting(wanted).count)
+    }
+
+    private static func wordSet(_ text: String) -> Set<String> {
+        Set(plain(text).split(separator: " ").map(String.init))
+    }
+
     // MARK: Helpers
+
+    /// Without accents, so "Bolesław" and "Boleslaw" are the same.
+    private static func plain(_ text: String) -> String {
+        words(text).folding(options: .diacriticInsensitive, locale: nil).replacingOccurrences(of: "ł", with: "l")
+    }
 
     private static func address(_ base: String, _ parts: [String: String]) -> URL? {
         var components = URLComponents(string: base)
@@ -173,8 +259,8 @@ enum ArtworkSearch {
     /// True if the names are equal, or one is the start of the other
     /// ("Arrival" and "Arrival Deluxe Edition").
     private static func isSame(_ first: String, _ second: String) -> Bool {
-        let a = words(first).folding(options: .diacriticInsensitive, locale: nil)
-        let b = words(second).folding(options: .diacriticInsensitive, locale: nil)
+        let a = plain(first)
+        let b = plain(second)
         guard !a.isEmpty, !b.isEmpty else { return false }
         if a == b { return true }
         return min(a.count, b.count) >= 4 && (a.hasPrefix(b + " ") || b.hasPrefix(a + " "))

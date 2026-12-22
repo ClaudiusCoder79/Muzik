@@ -28,7 +28,19 @@ struct ArtworkView: View {
         Color(.secondarySystemBackground)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                if let image {
+                if let image, image.size.width < image.size.height * 0.9 {
+                    // Book covers are tall. Show all of it on a blurred background.
+                    ZStack {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .blur(radius: 20)
+                            .opacity(0.6)
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                    }
+                } else if let image {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()

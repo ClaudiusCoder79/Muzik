@@ -232,15 +232,22 @@ final class Library: ObservableObject {
         let title: String
         let artist: String
         let ids: [String]
+        var names: [String] = []
+
+        var memo: String { ([key, title, artist] + names).joined(separator: "|") }
     }
 
     private func missingArtwork() -> [ArtworkJob] {
         var jobs: [ArtworkJob] = []
         for group in albums + books where group.artwork == nil {
             let ids = group.tracks.map(\.id)
-            if group.isBook || !(group.tracks.first?.album ?? "").isEmpty {
+            if group.isBook {
+                jobs.append(ArtworkJob(key: group.id, kind: .book, title: group.title,
+                                       artist: group.artist == "Various artists" ? "" : group.artist,
+                                       ids: ids, names: bookNames(group)))
+            } else if !(group.tracks.first?.album ?? "").isEmpty {
                 guard !group.artist.isEmpty, group.artist != "Various artists" else { continue }
-                jobs.append(ArtworkJob(key: group.id, kind: group.isBook ? .book : .album,
+                jobs.append(ArtworkJob(key: group.id, kind: .album,
                                        title: group.title, artist: group.artist, ids: ids))
             } else {
                 // Songs without an album are looked up one by one.
@@ -253,20 +260,38 @@ final class Library: ObservableObject {
         return jobs
     }
 
+    /// Folder and file names that may hold the book's title and author.
+    private func bookNames(_ group: MediaGroup) -> [String] {
+        guard let first = group.tracks.first else { return [] }
+        let fileName = ((first.id as NSString).lastPathComponent as NSString).deletingPathExtension
+        var folders = first.folder.split(separator: "/").map(String.init)
+        if let top = folders.first, [Folders.books, Folders.music].contains(top) { folders.removeFirst() }
+        guard let folder = folders.last else { return [fileName] }
+        var names = [folder]
+        if folders.count > 1 { names.append(folders[folders.count - 2] + " - " + folder) }
+        return names + [fileName]
+    }
+
     private func runArtworkSearch(always: Bool) async {
         let settings = UserDefaults.standard
         var tried = settings.dictionary(forKey: "artworkTried") as? [String: Double] ?? [:]
         let monthAgo = Date().timeIntervalSince1970 - 30 * 24 * 3600
-        let jobs = missingArtwork().filter { (tried[$0.key + "|" + $0.title + "|" + $0.artist] ?? 0) < monthAgo }
+        let jobs = missingArtwork().filter { (tried[$0.memo] ?? 0) < monthAgo }
 
         for (number, job) in jobs.enumerated() {
             guard always || wantsArtwork else { return }
             artworkStatus = "Looking for artwork \(number + 1) of \(jobs.count)…"
             do {
-                if let data = try await ArtworkSearch.best(job.kind, title: job.title, artist: job.artist) {
+                let data: Data?
+                if job.kind == .book {
+                    data = try await ArtworkSearch.bestForBook(title: job.title, artist: job.artist, names: job.names)
+                } else {
+                    data = try await ArtworkSearch.best(job.kind, title: job.title, artist: job.artist)
+                }
+                if let data {
                     _ = await setArtwork(data, for: job.ids)
                 }
-                tried[job.key + "|" + job.title + "|" + job.artist] = Date().timeIntervalSince1970
+                tried[job.memo] = Date().timeIntervalSince1970
                 settings.set(tried, forKey: "artworkTried")
             } catch {
                 return // Offline or the service is busy. Try again next time.

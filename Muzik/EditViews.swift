@@ -1,5 +1,6 @@
 import PhotosUI
 import SwiftUI
+import UIKit
 
 /// Edits one song or one file of a book.
 struct TrackEditor: View {
@@ -162,6 +163,15 @@ struct ArtworkChooser: View {
         NavigationStack {
             Form {
                 Section {
+                    Button { paste() } label: {
+                        Label("Paste cover", systemImage: "doc.on.clipboard")
+                    }
+                    .disabled(isBusy)
+                    if let page = imageSearchPage {
+                        Link(destination: page) {
+                            Label("Find a cover in Safari", systemImage: "safari")
+                        }
+                    }
                     PhotosPicker(selection: $photo, matching: .images) {
                         Label("Choose from Photos", systemImage: "photo.on.rectangle")
                     }
@@ -169,6 +179,8 @@ struct ArtworkChooser: View {
                         library.edit(group.tracks.map(\.id)) { $0.artwork = nil }
                         dismiss()
                     }
+                } footer: {
+                    Text("In Safari, press and hold a cover and tap Copy. Then come back and tap Paste cover.")
                 }
                 Section("Search online") {
                     TextField("Title", text: $title)
@@ -224,6 +236,39 @@ struct ArtworkChooser: View {
             Text(item.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
         .contentShape(Rectangle())
+    }
+
+    /// A web picture search for this album or book.
+    private var imageSearchPage: URL? {
+        let text = [title, artist, group.isBook ? "audiobook" : "album"].filter { !$0.isEmpty }
+        var components = URLComponents(string: "https://duckduckgo.com/")
+        components?.queryItems = [
+            URLQueryItem(name: "q", value: text.joined(separator: " ")),
+            URLQueryItem(name: "iax", value: "images"),
+            URLQueryItem(name: "ia", value: "images")
+        ]
+        return components?.url
+    }
+
+    /// Uses a copied picture, or downloads it if only its link was copied.
+    private func paste() {
+        message = nil
+        let clipboard = UIPasteboard.general
+        if let image = clipboard.image, let data = image.jpegData(compressionQuality: 0.95) {
+            isBusy = true
+            save(data)
+        } else if let link = clipboard.url ?? copiedLink(clipboard.string) {
+            isBusy = true
+            Task { save(try? await ArtworkSearch.fetch(link)) }
+        } else {
+            message = "There's no picture to paste. In Safari, press and hold a cover and tap Copy."
+        }
+    }
+
+    private func copiedLink(_ text: String?) -> URL? {
+        guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              text.lowercased().hasPrefix("https://") else { return nil }
+        return URL(string: text)
     }
 
     private func search() {
