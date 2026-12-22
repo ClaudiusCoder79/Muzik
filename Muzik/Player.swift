@@ -41,10 +41,10 @@ final class Player: ObservableObject {
     /// What the radio says is playing now, if it says so.
     @Published private(set) var radioSong: String?
     @Published private(set) var radioCover: String?
-    /// True while the radio is joining, or trying to get its connection back.
-    @Published private(set) var isRadioConnecting = false
+    /// True while the radio or a streamed episode is joining, or getting its connection back.
+    @Published private(set) var isConnecting = false
 
-    var radioStatus: String { isRadioConnecting ? "Connecting…" : (radioSong ?? "Playing live") }
+    var radioStatus: String { isConnecting ? "Connecting…" : (radioSong ?? "Playing live") }
     /// Newest first.
     @Published private(set) var recentSongs: [RadioSong] = []
 
@@ -52,7 +52,7 @@ final class Player: ObservableObject {
 
     var titleText: String { radioSong ?? current?.title ?? "" }
     var artistText: String {
-        if isRadio, isRadioConnecting { return "Connecting…" }
+        if isConnecting { return "Connecting…" }
         return radioSong == nil ? (current?.artist ?? "") : (current?.title ?? "")
     }
 
@@ -65,7 +65,8 @@ final class Player: ObservableObject {
     /// Books and podcasts get skip buttons and speed.
     var isSpoken: Bool { isBook || isPodcast }
 
-    let player = AVPlayer()
+    /// Plays everything except the radio. Swapped for a new one when a stream is left behind.
+    @Published private(set) var player = AVPlayer()
     /// True while the big player shows the video, so the small one doesn't.
     @Published var isBigVideoOpen = false
     private var unshuffledQueue: [Track] = []
@@ -75,6 +76,15 @@ final class Player: ObservableObject {
     private var lastSave = Date.distantPast
     private var timeObserver: Any?
     private var itemWatcher: AnyCancellable?
+    private var playerWatcher: AnyCancellable?
+    /// True when the main player is playing straight from the internet, not from a file.
+    private var loadedFromWeb = false
+    private var streamClock: Task<Void, Never>?
+    private var streamRetry: Task<Void, Never>?
+    private var streamRetries = 0
+    private var streamLastTime = -1.0
+    private var streamSecondsStuck = 0
+    private var streamSecondsPlayed = 0
     private var watchers: Set<AnyCancellable> = []
     private var radioReader: RadioReader?
     private var radioAddress = 0
@@ -112,10 +122,7 @@ final class Player: ObservableObject {
         let savedSpeed = settings.double(forKey: "speed")
         speed = savedSpeed > 0 ? savedSpeed : 1
 
-        // Keep the sound going when the phone is locked during a video.
-        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
-        watchTime()
-        watchVideoButtons()
+        watchPlayer()
         watchSystem()
         setUpLockScreenButtons()
     }
@@ -212,7 +219,7 @@ final class Player: ObservableObject {
             return
         }
         dropRadioPlayer()
-        isRadioConnecting = true
+        isConnecting = true
         radioLastTime = 0
         radioSecondsStuck = 0
         radioSecondsPlayed = 0
@@ -263,15 +270,15 @@ final class Player: ObservableObject {
             radioSecondsStuck = 0
             radioSecondsPlayed += 1
             radioHasPlayed = true
-            if isRadioConnecting {
-                isRadioConnecting = false
+            if isConnecting {
+                isConnecting = false
                 updateLockScreen()
             }
             // It has settled, so a later drop gets the full number of tries again.
             if radioSecondsPlayed == 20 { radioRetries = 0 }
         } else {
             radioSecondsStuck += 1
-            if radioSecondsStuck == 3, !isRadioConnecting { isRadioConnecting = true }
+            if radioSecondsStuck == 3, !isConnecting { isConnecting = true }
             // Silent for 15 seconds: the connection is dead, even if nothing said so.
             if radioSecondsStuck >= 15 { radioLost() }
         }
@@ -293,7 +300,7 @@ final class Player: ObservableObject {
         }
         // Only move to a spare address if this one gave no sound at all.
         if radioSecondsPlayed == 0 { radioAddress += 1 }
-        isRadioConnecting = true
+        isConnecting = true
         updateLockScreen()
         let wait = Double(min(radioRetries * 2, 10))
         radioRetry?.cancel()
@@ -323,7 +330,7 @@ final class Player: ObservableObject {
         dropRadioPlayer()
         radioSong = nil
         radioCover = nil
-        if isRadioConnecting { isRadioConnecting = false }
+        if isConnecting { isConnecting = false }
     }
 
     private func dropRadioPlayer() {
@@ -401,6 +408,113 @@ final class Player: ObservableObject {
         }
     }
 
+    // MARK: Streamed episodes
+    // An episode playing straight from the internet gets the same care as the radio:
+    // its old connection is closed in the background, a clock notices when it goes quiet,
+    // and it carries on from the same place after a short wait.
+
+    /// Stops the main player's current item. A stream's player is swapped for a new one,
+    /// so a dead connection is never closed on the thread that draws the screen.
+    private func leaveCurrentItem() {
+        itemWatcher = nil
+        if loadedFromWeb, player.currentItem != nil {
+            swapPlayer()
+        } else {
+            player.pause()
+        }
+    }
+
+    private func swapPlayer() {
+        let old = player
+        if let timeObserver { old.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+        playerWatcher = nil
+        itemWatcher = nil
+        old.pause()
+        player = AVPlayer()
+        watchPlayer()
+        let box = OldPlayer(old)
+        DispatchQueue.global(qos: .utility).async { box.close() }
+    }
+
+    private func watchStream() {
+        streamClock?.cancel()
+        streamClock = nil
+        streamLastTime = -1
+        streamSecondsStuck = 0
+        streamSecondsPlayed = 0
+        guard loadedFromWeb else { return }
+        streamClock = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                self?.streamTick()
+            }
+        }
+    }
+
+    private func stopStreamWatch() {
+        streamClock?.cancel()
+        streamClock = nil
+        streamRetry?.cancel()
+        streamRetry = nil
+        streamRetries = 0
+    }
+
+    private func streamTick() {
+        // While waiting to try again, there's nothing to watch.
+        guard loadedFromWeb, isPlaying, !isRadio, streamRetry == nil else { return }
+        let now = player.currentTime().seconds
+        if pendingSeek == nil, now.isFinite, abs(now - streamLastTime) > 0.2 {
+            streamLastTime = now
+            streamSecondsStuck = 0
+            streamSecondsPlayed += 1
+            if isConnecting {
+                isConnecting = false
+                updateLockScreen()
+            }
+            // It has settled, so a later drop gets the full number of tries again.
+            if streamSecondsPlayed == 30 { streamRetries = 0 }
+        } else {
+            streamSecondsStuck += 1
+            if streamSecondsStuck == 4, !isConnecting { isConnecting = true }
+            // Nothing for 20 seconds: the connection is dead, even if nothing said so.
+            if streamSecondsStuck >= 20 { streamLost() }
+        }
+    }
+
+    /// The connection dropped. Wait a little, then carry on from the same place, a few times at most.
+    private func streamLost() {
+        guard loadedFromWeb, isPlaying, !isRadio, streamRetry == nil else { return }
+        let place = pendingSeek ?? clock.time
+        streamRetries += 1
+        guard streamRetries <= 4 else {
+            streamGaveUp(at: place)
+            return
+        }
+        pendingSeek = place
+        clock.time = place
+        isConnecting = true
+        swapPlayer()
+        updateLockScreen()
+        let wait = Double(streamRetries * 2)
+        streamRetry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+            guard let self else { return }
+            self.streamRetry = nil
+            guard self.loadedFromWeb, self.isPlaying, !self.isRadio else { return }
+            self.load(at: self.pendingSeek ?? place, autoplay: true, isRetry: true)
+        }
+    }
+
+    private func streamGaveUp(at place: Double) {
+        let name = current?.title ?? "this episode"
+        pendingSeek = place
+        clock.time = place
+        swapPlayer()
+        pause()
+        errorMessage = "Lost the connection to \"\(name)\". Your place is saved. Check your internet connection, then press play."
+    }
+
     // MARK: Podcasts
 
     /// Plays an episode from where the listener stopped.
@@ -466,10 +580,11 @@ final class Player: ObservableObject {
         if sleep == .endOfChapter { setSleep(.off) }
         chapterTask?.cancel()
         chapters = []
-        itemWatcher = nil
-        pendingSeek = nil
-        player.pause()
+        leaveCurrentItem()
         if player.currentItem != nil { player.replaceCurrentItem(with: nil) }
+        loadedFromWeb = false
+        stopStreamWatch()
+        pendingSeek = nil
         clock.time = 0
         clock.duration = 0
         isPlaying = autoplay
@@ -479,13 +594,20 @@ final class Player: ObservableObject {
         updateLockScreen()
     }
 
-    private func load(at time: Double, autoplay: Bool) {
+    private func load(at time: Double, autoplay: Bool, isRetry: Bool = false) {
         guard let track = current else { return }
         if track.isLive == true {
             loadRadio(track, autoplay: autoplay)
             return
         }
         stopRadio()
+        if isRetry {
+            isConnecting = true
+        } else {
+            streamRetries = 0
+            streamRetry?.cancel()
+            streamRetry = nil
+        }
         if sleep == .endOfChapter { setSleep(.off) }
         chapterTask?.cancel()
         chapters = []
@@ -499,11 +621,16 @@ final class Player: ObservableObject {
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: url.isFileURL])
         let item = AVPlayerItem(asset: asset)
         item.audioTimePitchAlgorithm = .timeDomain
+        leaveCurrentItem()
+        loadedFromWeb = !url.isFileURL
         itemWatcher = item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in self?.itemChanged(status) }
-        player.pause()
+            .sink { [weak self, weak item] status in
+                guard let self, let item, item === self.player.currentItem else { return }
+                self.itemChanged(status)
+            }
         player.replaceCurrentItem(with: item)
+        watchStream()
         updateButtons()
         updateLockScreen()
         saveSession()
@@ -528,6 +655,11 @@ final class Player: ObservableObject {
             if isPlaying { startAudio() }
             updateLockScreen()
         case .failed:
+            if loadedFromWeb {
+                // Try again from the same place. If nothing is playing, wait until play is pressed.
+                if isPlaying { streamLost() }
+                return
+            }
             isPlaying = false
             pendingSeek = nil
             let name = current?.title ?? "this file"
@@ -552,8 +684,8 @@ final class Player: ObservableObject {
             return
         }
         isPlaying = true
-        if player.currentItem?.status == .failed {
-            load(at: clock.time, autoplay: true)
+        if player.currentItem == nil || player.currentItem?.status == .failed {
+            load(at: pendingSeek ?? clock.time, autoplay: true)
         } else if pendingSeek == nil {
             startAudio()
         }
@@ -567,6 +699,9 @@ final class Player: ObservableObject {
             // Let go of the stream, so it stops using data.
             stopRadio()
         }
+        streamRetry?.cancel()
+        streamRetry = nil
+        if isConnecting { isConnecting = false }
         saveState()
         updateLockScreen()
     }
@@ -721,10 +856,11 @@ final class Player: ObservableObject {
     }
 
     private func clear() {
-        player.pause()
+        leaveCurrentItem()
         stopRadio()
-        player.replaceCurrentItem(with: nil)
-        itemWatcher = nil
+        if player.currentItem != nil { player.replaceCurrentItem(with: nil) }
+        loadedFromWeb = false
+        stopStreamWatch()
         chapterTask?.cancel()
         isPlaying = false
         pendingSeek = nil
@@ -743,7 +879,10 @@ final class Player: ObservableObject {
 
     // MARK: While playing
 
-    private func watchTime() {
+    private func watchPlayer() {
+        // Keep the sound going when the phone is locked during a video.
+        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        watchVideoButtons()
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.tick() }
@@ -752,7 +891,7 @@ final class Player: ObservableObject {
 
     /// The video has its own play and pause buttons. Keep ours in step with them.
     private func watchVideoButtons() {
-        player.publisher(for: \.timeControlStatus)
+        playerWatcher = player.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, self.isVideo, self.pendingSeek == nil else { return }
@@ -765,7 +904,6 @@ final class Player: ObservableObject {
                 }
                 self.updateLockScreen()
             }
-            .store(in: &watchers)
     }
 
     private func tick() {
@@ -830,7 +968,10 @@ final class Player: ObservableObject {
                 if item === self.radioPlayer?.currentItem {
                     self.radioLost()
                 } else if item === self.player.currentItem {
-                    self.trackEnded()
+                    // A stream that stops well before its end has lost its connection.
+                    let isCutShort = self.loadedFromWeb && item.duration.isNumeric
+                        && self.clock.time < item.duration.seconds - 30
+                    if isCutShort { self.streamLost() } else { self.trackEnded() }
                 }
             }
             .store(in: &watchers)
@@ -838,9 +979,12 @@ final class Player: ObservableObject {
         center.publisher(for: .AVPlayerItemFailedToPlayToEndTime)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
-                guard let self, let item = note.object as? AVPlayerItem,
-                      item === self.radioPlayer?.currentItem else { return }
-                self.radioLost()
+                guard let self, let item = note.object as? AVPlayerItem else { return }
+                if item === self.radioPlayer?.currentItem {
+                    self.radioLost()
+                } else if item === self.player.currentItem, self.loadedFromWeb {
+                    self.streamLost()
+                }
             }
             .store(in: &watchers)
 

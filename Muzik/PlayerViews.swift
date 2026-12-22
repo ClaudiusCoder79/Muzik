@@ -145,7 +145,7 @@ struct PlayerView: View {
 
     private var subtitle: String {
         guard let track = player.current else { return "" }
-        if player.isRadio { return player.artistText }
+        if player.isRadio || player.isConnecting { return player.artistText }
         return [track.artist, track.album].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
