@@ -32,6 +32,35 @@ struct MediaGroup: Identifiable, Hashable, Sendable {
     var duration: Double { tracks.reduce(0) { $0 + $1.duration } }
 }
 
+/// Changes made in Muzik. The audio file itself is never touched.
+struct TrackEdit: Codable, Equatable, Sendable {
+    var title: String?
+    var artist: String?
+    var albumArtist: String?
+    var album: String?
+    var trackNumber: Int?
+    var discNumber: Int?
+    var artwork: String?
+
+    func applied(to track: Track) -> Track {
+        var track = track
+        if let title { track.title = title }
+        if let artist { track.artist = artist }
+        if let albumArtist { track.albumArtist = albumArtist }
+        if let album { track.album = album }
+        if let trackNumber { track.trackNumber = trackNumber }
+        if let discNumber { track.discNumber = discNumber }
+        if let artwork { track.artwork = artwork }
+        return track
+    }
+}
+
+struct Playlist: Codable, Identifiable, Hashable, Sendable {
+    var id = UUID()
+    var name: String
+    var trackIDs: [String]
+}
+
 struct Chapter: Identifiable, Hashable, Sendable {
     let id: Int
     let title: String
@@ -50,6 +79,8 @@ enum Folders {
     static let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     static let artwork = support.appendingPathComponent("Artwork", isDirectory: true)
     static let index = support.appendingPathComponent("library.json")
+    static let edits = support.appendingPathComponent("edits.json")
+    static let playlists = support.appendingPathComponent("playlists.json")
 
     static let music = "Music"
     static let books = "Audiobooks"

@@ -285,6 +285,17 @@ final class Player: ObservableObject {
         }
     }
 
+    /// Shows new titles and artwork after an edit, without stopping the music.
+    func refresh(from library: [Track]) {
+        guard !queue.isEmpty else { return }
+        let known = Dictionary(library.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let updated = queue.map { known[$0.id] ?? $0 }
+        guard updated != queue else { return }
+        queue = updated
+        unshuffledQueue = unshuffledQueue.map { known[$0.id] ?? $0 }
+        updateLockScreen()
+    }
+
     /// Call before files are moved or deleted.
     func forget(_ tracks: [Track]) {
         let ids = Set(tracks.map(\.id))

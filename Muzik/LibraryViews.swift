@@ -43,8 +43,12 @@ struct LibraryTab: View {
 
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
+    @EnvironmentObject private var playlists: PlaylistStore
     @State private var search = ""
-    @State private var showSongs = false
+    @State private var show = MusicSection.albums
+    @State private var isNamingPlaylist = false
+    @State private var newName = ""
+    @AppStorage(Library.autoArtworkKey) private var autoArtwork = true
     @State private var isImporting = false
 
     private let columns = [GridItem(.adaptive(minimum: 150), spacing: 16, alignment: .top)]
@@ -53,13 +57,29 @@ struct LibraryTab: View {
         NavigationStack {
             content
                 .navigationTitle(isBooks ? "Audiobooks" : "Music")
-                .navigationDestination(for: MediaGroup.self) { CollectionView(collection: $0) }
+                .navigationDestination(for: MediaGroup.self) { CollectionView(start: $0) }
+                .navigationDestination(for: UUID.self) { PlaylistView(id: $0) }
                 .searchable(text: $search)
                 .refreshable { await library.scan() }
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { isImporting = true } label: { Label("Add files", systemImage: "plus") }
                     }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Toggle("Download missing artwork", isOn: $autoArtwork)
+                            Button { library.findMissingArtwork(again: true) } label: {
+                                Label("Look for artwork now", systemImage: "photo.badge.arrow.down")
+                            }
+                        } label: {
+                            Label("Options", systemImage: "ellipsis.circle")
+                        }
+                    }
+                }
+                .alert("New playlist", isPresented: $isNamingPlaylist) {
+                    TextField("Name", text: $newName)
+                    Button("Create") { playlists.create(newName) }
+                    Button("Cancel", role: .cancel) {}
                 }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -80,8 +100,10 @@ struct LibraryTab: View {
                 EmptyLibrary(isBooks: isBooks, status: library.status)
                     .containerRelativeFrame(.vertical)
             }
-        } else if showSongs && !isBooks {
+        } else if show == .songs && !isBooks {
             songList
+        } else if show == .playlists && !isBooks {
+            playlistList
         } else {
             grid
         }
@@ -123,22 +145,52 @@ struct LibraryTab: View {
                     TrackRow(track: song, number: nil, isCurrent: player.current?.id == song.id)
                 }
                 .buttonStyle(.plain)
+                .modifier(TrackMenu(track: song))
+            }
+        }
+        .listStyle(.plain)
+    }
+
+    private var playlistList: some View {
+        List {
+            Section {
+                songPicker
+                Button {
+                    newName = ""
+                    isNamingPlaylist = true
+                } label: {
+                    Label("New playlist", systemImage: "plus")
+                }
+            }
+            .listRowSeparator(.hidden)
+            ForEach(playlists.playlists.filter { search.isEmpty || $0.name.localizedStandardContains(search) }) { list in
+                NavigationLink(value: list.id) {
+                    HStack(spacing: 12) {
+                        ArtworkView(name: list.trackIDs.lazy.compactMap { library.byID[$0]?.artwork }.first, corner: 6)
+                            .frame(width: 52, height: 52)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(list.name).lineLimit(1)
+                            Text("\(list.trackIDs.count) songs").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
         }
         .listStyle(.plain)
     }
 
     private var songPicker: some View {
-        Picker("Show", selection: $showSongs) {
-            Text("Albums").tag(false)
-            Text("Songs").tag(true)
+        Picker("Show", selection: $show) {
+            Text("Albums").tag(MusicSection.albums)
+            Text("Songs").tag(MusicSection.songs)
+            Text("Playlists").tag(MusicSection.playlists)
         }
         .pickerStyle(.segmented)
     }
 
     @ViewBuilder
     private var scanStatus: some View {
-        if let status = library.status {
+        if let status = library.status ?? library.artworkStatus {
             HStack(spacing: 8) {
                 ProgressView()
                 Text(status).font(.footnote).foregroundStyle(.secondary)
@@ -165,6 +217,8 @@ struct LibraryTab: View {
         }
     }
 }
+
+enum MusicSection { case albums, songs, playlists }
 
 struct EmptyLibrary: View {
     let isBooks: Bool
@@ -238,12 +292,19 @@ struct TrackRow: View {
 
 /// One album or one book.
 struct CollectionView: View {
-    let collection: MediaGroup
+    let start: MediaGroup
 
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
+    @EnvironmentObject private var playlists: PlaylistStore
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
+    @State private var isAdding = false
+    @State private var isEditing = false
+    @State private var isChoosingArtwork = false
+
+    /// The latest version, so edits show straight away.
+    private var collection: MediaGroup { library.group(containing: start.tracks.first?.id) ?? start }
 
     var body: some View {
         List {
@@ -255,32 +316,55 @@ struct CollectionView: View {
                     TrackRow(track: track, number: position + 1, isCurrent: player.current?.id == track.id)
                 }
                 .buttonStyle(.plain)
+                .modifier(TrackMenu(track: track))
             }
         }
         .listStyle(.plain)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $isAdding) { AddToPlaylistView(trackIDs: collection.tracks.map(\.id)) }
+        .sheet(isPresented: $isEditing) { GroupEditor(group: collection) }
+        .sheet(isPresented: $isChoosingArtwork) { ArtworkChooser(group: collection) }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        change { await library.move(collection, toBooks: !collection.isBook) }
-                    } label: {
-                        Label(collection.isBook ? "Move to Music" : "Move to Audiobooks", systemImage: "folder")
-                    }
-                    Button(role: .destructive) { confirmDelete = true } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
-                } label: {
-                    Label("More", systemImage: "ellipsis.circle")
-                }
+                moreMenu
             }
         }
         .confirmationDialog("Delete \"\(collection.title)\"?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete \(collection.tracks.count) file(s)", role: .destructive) {
-                change { await library.delete(collection.tracks) }
+                let group = collection
+                change(group) {
+                    await library.delete(group.tracks)
+                    playlists.removeTracks(Set(group.tracks.map(\.id)))
+                }
             }
         } message: {
             Text("This removes the files from this device. It can't be undone.")
+        }
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            if !collection.isBook {
+                Button { isAdding = true } label: {
+                    Label("Add to playlist", systemImage: "text.badge.plus")
+                }
+            }
+            Button { isEditing = true } label: { Label("Edit info", systemImage: "pencil") }
+            Button { isChoosingArtwork = true } label: { Label("Change artwork", systemImage: "photo") }
+            Button {
+                let group = collection
+                change(group) {
+                    let moved = await library.move(group, toBooks: !group.isBook)
+                    playlists.renameTracks(moved)
+                }
+            } label: {
+                Label(collection.isBook ? "Move to Music" : "Move to Audiobooks", systemImage: "folder")
+            }
+            Button(role: .destructive) { confirmDelete = true } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        } label: {
+            Label("More", systemImage: "ellipsis.circle")
         }
     }
 
@@ -328,8 +412,8 @@ struct CollectionView: View {
         }
     }
 
-    private func change(_ work: @escaping @MainActor () async -> Void) {
-        player.forget(collection.tracks)
+    private func change(_ group: MediaGroup, _ work: @escaping @MainActor () async -> Void) {
+        player.forget(group.tracks)
         dismiss()
         Task { await work() }
     }

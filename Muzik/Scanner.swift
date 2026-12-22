@@ -129,7 +129,7 @@ enum LibraryScanner {
     }
 
     /// Saves a smaller copy of the picture. The same cover is only stored once.
-    private static func saveArtwork(_ data: Data) -> String? {
+    static func saveArtwork(_ data: Data) -> String? {
         let hash = SHA256.hash(data: data).prefix(12).map { String(format: "%02x", $0) }.joined()
         let name = hash + ".jpg"
         let target = Folders.artwork.appendingPathComponent(name)

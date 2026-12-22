@@ -4,6 +4,7 @@ import SwiftUI
 struct MuzikApp: App {
     @StateObject private var library = Library()
     @StateObject private var player = Player()
+    @StateObject private var playlists = PlaylistStore()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -11,7 +12,9 @@ struct MuzikApp: App {
             RootView()
                 .environmentObject(library)
                 .environmentObject(player)
+                .environmentObject(playlists)
                 .tint(Color.brand)
+                .onChange(of: library.tracks) { _, tracks in player.refresh(from: tracks) }
                 .task {
                     player.restoreSession(from: library.tracks)
                 }
