@@ -24,6 +24,10 @@ final class Player: ObservableObject {
     @Published private(set) var index = 0
     @Published private(set) var isPlaying = false
     @Published private(set) var bookID: String?
+    @Published private(set) var isPodcast = false
+    /// Podcast episodes waiting to play, not counting the one playing now.
+    @Published private(set) var upNext: [Track] = []
+    @Published private(set) var episodes: [String: EpisodeState] = [:]
     @Published private(set) var isShuffled = false
     @Published private(set) var repeatMode = RepeatMode.off
     @Published private(set) var speed = 1.0
@@ -36,6 +40,8 @@ final class Player: ObservableObject {
 
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
     var isBook: Bool { bookID != nil }
+    /// Books and podcasts get skip buttons and speed.
+    var isSpoken: Bool { isBook || isPodcast }
 
     private let player = AVPlayer()
     private var unshuffledQueue: [Track] = []
@@ -54,6 +60,14 @@ final class Player: ObservableObject {
            let saved = try? JSONDecoder().decode([String: BookProgress].self, from: data) {
             progress = saved
         }
+        if let data = settings.data(forKey: "episodes"),
+           let saved = try? JSONDecoder().decode([String: EpisodeState].self, from: data) {
+            episodes = saved
+        }
+        if let data = settings.data(forKey: "upNext"),
+           let saved = try? JSONDecoder().decode([Track].self, from: data) {
+            upNext = saved
+        }
         repeatMode = RepeatMode(rawValue: settings.string(forKey: "repeatMode") ?? "") ?? .off
         let savedSpeed = settings.double(forKey: "speed")
         speed = savedSpeed > 0 ? savedSpeed : 1
@@ -69,6 +83,7 @@ final class Player: ObservableObject {
         guard !tracks.isEmpty else { return }
         saveState()
         bookID = nil
+        isPodcast = false
         unshuffledQueue = tracks
         isShuffled = shuffled
         queue = shuffled ? tracks.shuffled() : tracks
@@ -85,6 +100,7 @@ final class Player: ObservableObject {
         }
         saveState()
         bookID = book.id
+        isPodcast = false
         isShuffled = false
         queue = book.tracks
         unshuffledQueue = book.tracks
@@ -101,6 +117,66 @@ final class Player: ObservableObject {
         }
     }
 
+    // MARK: Podcasts
+
+    /// Plays an episode from where the listener stopped.
+    func playEpisode(_ episode: Track) {
+        if isPodcast, current?.id == episode.id {
+            resume()
+            return
+        }
+        saveState()
+        // An unfinished episode goes back to the front of the queue.
+        if isPodcast, let current, clock.time > 1, episodes[current.id]?.isPlayed != true {
+            upNext.removeAll { $0.id == current.id }
+            upNext.insert(current, at: 0)
+        }
+        startEpisode(episode, autoplay: true)
+    }
+
+    private func startEpisode(_ episode: Track, autoplay: Bool) {
+        bookID = nil
+        isPodcast = true
+        isShuffled = false
+        upNext.removeAll { $0.id == episode.id }
+        queue = [episode]
+        index = 0
+        updateUpNext()
+        let state = episodes[episode.id] ?? EpisodeState()
+        if state.isPlayed, autoplay { episodes[episode.id] = EpisodeState() }
+        load(at: state.isPlayed ? 0 : state.time, autoplay: autoplay)
+    }
+
+    func addToUpNext(_ episode: Track, first: Bool) {
+        guard !(isPodcast && current?.id == episode.id) else { return }
+        upNext.removeAll { $0.id == episode.id }
+        upNext.insert(episode, at: first ? 0 : upNext.count)
+        updateUpNext()
+    }
+
+    func removeFromUpNext(_ ids: Set<String>) {
+        upNext.removeAll { ids.contains($0.id) }
+        updateUpNext()
+    }
+
+    /// Keeps the queue the player shows the same as Up Next, and remembers it.
+    private func updateUpNext() {
+        if isPodcast, let current {
+            queue = [current] + upNext
+            unshuffledQueue = queue
+        }
+        if let data = try? JSONEncoder().encode(upNext) { settings.set(data, forKey: "upNext") }
+    }
+
+    func setPlayed(_ ids: [String], _ isPlayed: Bool) {
+        for id in ids { episodes[id] = isPlayed ? EpisodeState(time: 0, isPlayed: true) : nil }
+        writeEpisodes()
+    }
+
+    private func writeEpisodes() {
+        if let data = try? JSONEncoder().encode(episodes) { settings.set(data, forKey: "episodes") }
+    }
+
     private func load(at time: Double, autoplay: Bool) {
         guard let track = current else { return }
         if sleep == .endOfChapter { setSleep(.off) }
@@ -111,7 +187,9 @@ final class Player: ObservableObject {
         pendingSeek = time
         isPlaying = autoplay
 
-        let asset = AVURLAsset(url: track.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        // Exact timing means reading the whole file, so only do that for files on this device.
+        let url = track.url
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: url.isFileURL])
         let item = AVPlayerItem(asset: asset)
         item.audioTimePitchAlgorithm = .timeDomain
         itemWatcher = item.publisher(for: \.status)
@@ -123,6 +201,7 @@ final class Player: ObservableObject {
         updateLockScreen()
         saveSession()
 
+        guard url.isFileURL else { return }
         chapterTask = Task { [weak self] in
             let found = await Self.readChapters(asset)
             guard !Task.isCancelled else { return }
@@ -144,7 +223,10 @@ final class Player: ObservableObject {
         case .failed:
             isPlaying = false
             pendingSeek = nil
-            errorMessage = "Can't play \"\(current?.title ?? "this file")\". It may be damaged or copy-protected."
+            let name = current?.title ?? "this file"
+            errorMessage = isPodcast
+                ? "Can't play \"\(name)\". Check your internet connection and try again."
+                : "Can't play \"\(name)\". It may be damaged or copy-protected."
             updateLockScreen()
         default:
             break
@@ -176,14 +258,14 @@ final class Player: ObservableObject {
     private func startAudio() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: isBook ? .spokenAudio : .default)
+            try session.setCategory(.playback, mode: isSpoken ? .spokenAudio : .default)
             try session.setActive(true)
         } catch {
             isPlaying = false
             errorMessage = "The iPhone's sound is in use by another app. Try again in a moment."
             return
         }
-        player.rate = Float(isBook ? speed : 1)
+        player.rate = Float(isSpoken ? speed : 1)
     }
 
     func seek(to time: Double) {
@@ -210,7 +292,7 @@ final class Player: ObservableObject {
         if target < 0, isBook, index > 0 {
             index -= 1
             load(at: max(0, (current?.duration ?? 0) + target), autoplay: isPlaying)
-        } else if target >= clock.duration, clock.duration > 0, index + 1 < queue.count {
+        } else if target >= clock.duration, clock.duration > 0, isBook, index + 1 < queue.count {
             index += 1
             load(at: 0, autoplay: isPlaying)
         } else {
@@ -219,6 +301,12 @@ final class Player: ObservableObject {
     }
 
     func next() {
+        if isPodcast {
+            guard let episode = upNext.first else { return }
+            saveState()
+            startEpisode(episode, autoplay: isPlaying)
+            return
+        }
         if index + 1 < queue.count {
             index += 1
         } else if repeatMode == .all, !isBook {
@@ -240,12 +328,16 @@ final class Player: ObservableObject {
 
     func jump(to newIndex: Int) {
         guard queue.indices.contains(newIndex) else { return }
+        if isPodcast {
+            playEpisode(queue[newIndex])
+            return
+        }
         index = newIndex
         load(at: 0, autoplay: true)
     }
 
     func toggleShuffle() {
-        guard !isBook, let playing = current else { return }
+        guard !isSpoken, let playing = current else { return }
         isShuffled.toggle()
         if isShuffled {
             var rest = queue
@@ -271,14 +363,14 @@ final class Player: ObservableObject {
     func setSpeed(_ value: Double) {
         speed = value
         settings.set(value, forKey: "speed")
-        if isPlaying, isBook, pendingSeek == nil { player.rate = Float(value) }
+        if isPlaying, isSpoken, pendingSeek == nil { player.rate = Float(value) }
         updateLockScreen()
     }
 
     func setSleep(_ mode: SleepMode) {
         sleep = mode
         sleepStopTime = nil
-        if mode == .endOfChapter,
+        if mode == .endOfChapter, !isPodcast,
            let chapter = chapters.last(where: { $0.start <= clock.time + 0.5 }),
            chapter.id != chapters.last?.id {
             sleepStopTime = chapter.end
@@ -310,6 +402,7 @@ final class Player: ObservableObject {
         unshuffledQueue = []
         index = 0
         bookID = nil
+        isPodcast = false
         chapters = []
         clock.time = 0
         clock.duration = 0
@@ -347,6 +440,16 @@ final class Player: ObservableObject {
     private func trackEnded() {
         let stopNow = sleep == .endOfChapter
         if stopNow { setSleep(.off) }
+
+        if isPodcast {
+            if let current { setPlayed([current.id], true) }
+            if let episode = upNext.first {
+                startEpisode(episode, autoplay: !stopNow)
+            } else {
+                load(at: 0, autoplay: false)
+            }
+            return
+        }
 
         if repeatMode == .one, !isBook, !stopNow {
             seek(to: 0)
@@ -442,6 +545,11 @@ final class Player: ObservableObject {
             progress[bookID] = hasStarted ? BookProgress(trackID: current.id, time: clock.time) : nil
             writeProgress()
         }
+        // Under a second in counts as not started, so a finished episode stays finished.
+        if isPodcast, clock.time > 1 {
+            episodes[current.id] = EpisodeState(time: clock.time)
+            writeEpisodes()
+        }
         settings.set(clock.time, forKey: "session.time")
     }
 
@@ -450,6 +558,8 @@ final class Player: ObservableObject {
     }
 
     private func saveSession() {
+        let episode = isPodcast ? current : nil
+        settings.set(episode.flatMap { try? JSONEncoder().encode($0) }, forKey: "session.episode")
         settings.set(queue.map(\.id), forKey: "session.queue")
         settings.set(index, forKey: "session.index")
         settings.set(bookID, forKey: "session.book")
@@ -458,6 +568,11 @@ final class Player: ObservableObject {
 
     /// Puts back what was playing last time, paused.
     func restoreSession(from library: [Track]) {
+        if queue.isEmpty, let data = settings.data(forKey: "session.episode"),
+           let episode = try? JSONDecoder().decode(Track.self, from: data) {
+            startEpisode(episode, autoplay: false)
+            return
+        }
         guard queue.isEmpty, let ids = settings.stringArray(forKey: "session.queue"), !ids.isEmpty else { return }
         let known = Dictionary(library.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let tracks = ids.compactMap { known[$0] }
@@ -525,10 +640,10 @@ final class Player: ObservableObject {
     /// Books get 30-second skip buttons, music gets next and previous.
     private func updateButtons() {
         let center = MPRemoteCommandCenter.shared()
-        center.skipBackwardCommand.isEnabled = isBook
-        center.skipForwardCommand.isEnabled = isBook
-        center.nextTrackCommand.isEnabled = !isBook
-        center.previousTrackCommand.isEnabled = !isBook
+        center.skipBackwardCommand.isEnabled = isSpoken
+        center.skipForwardCommand.isEnabled = isSpoken
+        center.nextTrackCommand.isEnabled = !isSpoken
+        center.previousTrackCommand.isEnabled = !isSpoken
     }
 
     private func updateLockScreen() {
@@ -542,8 +657,8 @@ final class Player: ObservableObject {
             MPMediaItemPropertyAlbumTitle: track.album,
             MPMediaItemPropertyPlaybackDuration: clock.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: clock.time,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? (isBook ? speed : 1) : 0,
-            MPNowPlayingInfoPropertyDefaultPlaybackRate: isBook ? speed : 1
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? (isSpoken ? speed : 1) : 0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: isSpoken ? speed : 1
         ]
         if let name = track.artwork, let image = ArtworkStore.image(name) {
             info[MPMediaItemPropertyArtwork] = lockScreenArtwork(image)

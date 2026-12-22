@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 struct RootView: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
+    @EnvironmentObject private var podcasts: PodcastStore
+    @EnvironmentObject private var downloads: EpisodeDownloads
     @State private var showPlayer = false
 
     var body: some View {
@@ -12,6 +14,8 @@ struct RootView: View {
                 .tabItem { Label("Music", systemImage: "music.note") }
             LibraryTab(isBooks: true, openPlayer: { showPlayer = true })
                 .tabItem { Label("Audiobooks", systemImage: "book.closed") }
+            PodcastsTab(openPlayer: { showPlayer = true })
+                .tabItem { Label("Podcasts", systemImage: "antenna.radiowaves.left.and.right") }
         }
         .sheet(isPresented: $showPlayer) {
             PlayerView()
@@ -19,17 +23,23 @@ struct RootView: View {
         .alert("Something went wrong", isPresented: hasError) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text(library.errorMessage ?? player.errorMessage ?? "")
+            Text(currentError ?? "")
         }
+    }
+
+    private var currentError: String? {
+        library.errorMessage ?? player.errorMessage ?? podcasts.errorMessage ?? downloads.errorMessage
     }
 
     private var hasError: Binding<Bool> {
         Binding(
-            get: { library.errorMessage != nil || player.errorMessage != nil },
+            get: { currentError != nil },
             set: { isShown in
                 if !isShown {
                     library.errorMessage = nil
                     player.errorMessage = nil
+                    podcasts.errorMessage = nil
+                    downloads.errorMessage = nil
                 }
             }
         )

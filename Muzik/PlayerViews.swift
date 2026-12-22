@@ -30,12 +30,12 @@ struct MiniPlayer: View {
             }
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
 
-            Button { player.isBook ? player.skip(30) : player.next() } label: {
-                Image(systemName: player.isBook ? "goforward.30" : "forward.fill")
+            Button { player.isSpoken ? player.skip(30) : player.next() } label: {
+                Image(systemName: player.isSpoken ? "goforward.30" : "forward.fill")
                     .font(.title3)
                     .frame(width: 44, height: 44)
             }
-            .accessibilityLabel(player.isBook ? "Forward 30 seconds" : "Next")
+            .accessibilityLabel(player.isSpoken ? "Forward 30 seconds" : "Next")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -92,7 +92,7 @@ struct PlayerView: View {
             }
             .accessibilityLabel("Previous")
             Spacer()
-            if player.isBook {
+            if player.isSpoken {
                 Button { player.skip(-30) } label: {
                     Image(systemName: "gobackward.30").font(.title).frame(width: 48, height: 48)
                 }
@@ -104,7 +104,7 @@ struct PlayerView: View {
                     .font(.system(size: 72))
             }
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
-            if player.isBook {
+            if player.isSpoken {
                 Spacer()
                 Button { player.skip(30) } label: {
                     Image(systemName: "goforward.30").font(.title).frame(width: 48, height: 48)
@@ -121,7 +121,7 @@ struct PlayerView: View {
 
     private var extraButtons: some View {
         HStack {
-            if player.isBook {
+            if player.isSpoken {
                 speedMenu
             } else {
                 Button { player.toggleShuffle() } label: {
@@ -182,7 +182,7 @@ struct PlayerView: View {
                         player.setSleep(.at(Date().addingTimeInterval(Double(minutes) * 60)))
                     }
                 }
-                Button(player.isBook ? "End of chapter" : "End of song") { player.setSleep(.endOfChapter) }
+                Button("End of " + partName) { player.setSleep(.endOfChapter) }
                 if player.sleep != .off {
                     Button("Turn off", role: .destructive) { player.setSleep(.off) }
                 }
@@ -194,11 +194,15 @@ struct PlayerView: View {
         .accessibilityLabel("Sleep timer")
     }
 
+    private var partName: String {
+        player.isPodcast ? "episode" : (player.isBook ? "chapter" : "song")
+    }
+
     private var sleepTitle: String {
         switch player.sleep {
         case .off: return "Sleep timer"
         case .at(let date): return "Stops at " + date.formatted(date: .omitted, time: .shortened)
-        case .endOfChapter: return player.isBook ? "Stops at end of chapter" : "Stops at end of song"
+        case .endOfChapter: return "Stops at end of " + partName
         }
     }
 }
@@ -261,7 +265,7 @@ struct UpNextView: View {
                             }
                         }
                     }
-                    Section(player.isBook ? "Files" : "Songs") {
+                    Section(player.isPodcast ? "Episodes" : (player.isBook ? "Files" : "Songs")) {
                         ForEach(Array(player.queue.enumerated()), id: \.offset) { position, track in
                             Button {
                                 player.jump(to: position)
@@ -271,6 +275,11 @@ struct UpNextView: View {
                             }
                             .buttonStyle(.plain)
                             .id("queue-\(position)")
+                            .swipeActions {
+                                if player.isPodcast, position > 0 {
+                                    Button("Remove", role: .destructive) { player.removeFromUpNext([track.id]) }
+                                }
+                            }
                         }
                     }
                 }

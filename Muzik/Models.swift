@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// One audio file.
@@ -15,8 +16,15 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
     var duration: Double
     var artwork: String?
     var isBook: Bool
+    /// Where a podcast episode is on the internet. Nil for the user's own files.
+    var streamURL: String? = nil
 
-    var url: URL { Folders.documents.appendingPathComponent(id) }
+    var url: URL {
+        guard let streamURL else { return Folders.documents.appendingPathComponent(id) }
+        let download = Folders.episodeFile(id: id, address: streamURL)
+        if FileManager.default.fileExists(atPath: download.path) { return download }
+        return URL(string: streamURL) ?? download
+    }
     var folder: String { (id as NSString).deletingLastPathComponent }
 }
 
@@ -55,6 +63,12 @@ struct TrackEdit: Codable, Equatable, Sendable {
     }
 }
 
+/// How far the listener got in a podcast episode.
+struct EpisodeState: Codable, Equatable, Sendable {
+    var time: Double = 0
+    var isPlayed = false
+}
+
 struct Playlist: Codable, Identifiable, Hashable, Sendable {
     var id = UUID()
     var name: String
@@ -82,6 +96,17 @@ enum Folders {
     static let edits = support.appendingPathComponent("edits.json")
     static let playlists = support.appendingPathComponent("playlists.json")
 
+    static let podcasts = support.appendingPathComponent("podcasts.json")
+    static let episodes = support.appendingPathComponent("Episodes", isDirectory: true)
+
+    /// Where a downloaded episode is kept.
+    static func episodeFile(id: String, address: String) -> URL {
+        let hash = SHA256.hash(data: Data(id.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+        let ending = URL(string: address)?.pathExtension.lowercased() ?? ""
+        let known = ["mp3", "m4a", "m4b", "aac", "mp4", "wav"].contains(ending)
+        return episodes.appendingPathComponent(hash + "." + (known ? ending : "mp3"))
+    }
+
     static let music = "Music"
     static let books = "Audiobooks"
 
@@ -89,7 +114,8 @@ enum Folders {
         let folders = [
             documents.appendingPathComponent(music, isDirectory: true),
             documents.appendingPathComponent(books, isDirectory: true),
-            artwork
+            artwork,
+            episodes
         ]
         for folder in folders {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
