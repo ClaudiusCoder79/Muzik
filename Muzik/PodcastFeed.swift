@@ -7,6 +7,7 @@ struct Episode: Codable, Identifiable, Hashable, Sendable {
     let duration: Double
     let audio: String
     let notes: String
+    var isVideo: Bool? = nil
 }
 
 struct Podcast: Codable, Identifiable, Hashable, Sendable {
@@ -25,7 +26,8 @@ struct Podcast: Codable, Identifiable, Hashable, Sendable {
     func track(_ episode: Episode) -> Track {
         Track(id: episode.id, size: 0, modified: 0, title: episode.title, artist: title,
               albumArtist: "", album: "", trackNumber: 0, discNumber: 0,
-              duration: episode.duration, artwork: artwork, isBook: false, streamURL: episode.audio)
+              duration: episode.duration, artwork: artwork, isBook: false, streamURL: episode.audio,
+              isVideo: episode.isVideo)
     }
 }
 
@@ -68,9 +70,12 @@ final class FeedReader: NSObject, XMLParserDelegate {
             item = [:]
         } else if name == "enclosure", parent == "item" {
             let type = attributes["type"] ?? ""
-            // Some feeds list a video too. Keep the first sound file.
-            if item["audio"] == nil, !type.hasPrefix("video"), !type.hasPrefix("image") {
-                item["audio"] = attributes["url"]
+            let address = attributes["url"] ?? ""
+            let ending = URL(string: address)?.pathExtension.lowercased() ?? ""
+            if type.hasPrefix("video") || (!type.hasPrefix("audio") && ["mp4", "m4v", "mov"].contains(ending)) {
+                if item["video"] == nil { item["video"] = address }
+            } else if item["audio"] == nil, !type.hasPrefix("image") {
+                item["audio"] = address
             }
         } else if name == "itunes:image", parent == "channel" {
             channel["artwork"] = attributes["href"]
@@ -100,7 +105,9 @@ final class FeedReader: NSObject, XMLParserDelegate {
     }
 
     private func finishItem() {
-        guard let audio = item["audio"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+        // If an episode comes as both, the video is the one to keep.
+        let isVideo = item["video"] != nil
+        guard let audio = (item["video"] ?? item["audio"])?.trimmingCharacters(in: .whitespacesAndNewlines),
               let url = URL(string: audio), url.scheme?.hasPrefix("http") == true else { return }
         let notes = item["content:encoded"] ?? item["description"] ?? item["itunes:summary"] ?? ""
         episodes.append(Episode(
@@ -109,7 +116,8 @@ final class FeedReader: NSObject, XMLParserDelegate {
             date: Self.date(item["pubDate"] ?? ""),
             duration: Self.seconds(item["itunes:duration"] ?? ""),
             audio: audio,
-            notes: Self.plainText(notes)
+            notes: Self.plainText(notes),
+            isVideo: isVideo
         ))
     }
 

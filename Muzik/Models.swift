@@ -18,6 +18,9 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
     var isBook: Bool
     /// Where a podcast episode is on the internet. Nil for the user's own files.
     var streamURL: String? = nil
+    var isVideo: Bool? = nil
+    /// Live radio: no start, end or position.
+    var isLive: Bool? = nil
 
     var url: URL {
         guard let streamURL else { return Folders.documents.appendingPathComponent(id) }
@@ -103,7 +106,7 @@ enum Folders {
     static func episodeFile(id: String, address: String) -> URL {
         let hash = SHA256.hash(data: Data(id.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
         let ending = URL(string: address)?.pathExtension.lowercased() ?? ""
-        let known = ["mp3", "m4a", "m4b", "aac", "mp4", "wav"].contains(ending)
+        let known = ["mp3", "m4a", "m4b", "aac", "mp4", "m4v", "mov", "wav"].contains(ending)
         return episodes.appendingPathComponent(hash + "." + (known ? ending : "mp3"))
     }
 

@@ -196,8 +196,12 @@ struct AddToPlaylistView: View {
 /// The menu that opens when you press and hold a song.
 struct TrackMenu: ViewModifier {
     let track: Track
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var player: Player
+    @EnvironmentObject private var playlists: PlaylistStore
     @State private var isAdding = false
     @State private var isEditing = false
+    @State private var confirmDelete = false
 
     func body(content: Content) -> some View {
         content
@@ -208,6 +212,18 @@ struct TrackMenu: ViewModifier {
                     }
                 }
                 Button { isEditing = true } label: { Label("Edit info", systemImage: "pencil") }
+                Button(role: .destructive) { confirmDelete = true } label: { Label("Delete", systemImage: "trash") }
+            }
+            .confirmationDialog("Delete \"\(track.title)\"?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                Button("Delete", role: .destructive) {
+                    player.forget([track])
+                    Task {
+                        await library.delete([track])
+                        playlists.removeTracks([track.id])
+                    }
+                }
+            } message: {
+                Text("This removes the file from this device. It can't be undone.")
             }
             .sheet(isPresented: $isAdding) { AddToPlaylistView(trackIDs: [track.id]) }
             .sheet(isPresented: $isEditing) { TrackEditor(track: track) }

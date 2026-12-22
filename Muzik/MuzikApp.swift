@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct MuzikApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var library = Library()
     @StateObject private var player = Player()
     @StateObject private var playlists = PlaylistStore()

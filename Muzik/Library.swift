@@ -201,6 +201,21 @@ final class Library: ObservableObject {
         return true
     }
 
+    // MARK: Backup
+
+    var allEdits: [String: TrackEdit] { edits }
+
+    func restore(edits saved: [String: TrackEdit], artwork: [String: Data]) {
+        for (name, data) in artwork {
+            // Only plain picture names, so a damaged backup can't write anywhere else.
+            guard name.range(of: "^[0-9a-f]+\\.jpg$", options: .regularExpression) != nil else { continue }
+            try? data.write(to: Folders.artwork.appendingPathComponent(name), options: .atomic)
+        }
+        edits.merge(saved) { _, new in new }
+        saveEdits()
+        rebuild()
+    }
+
     private func saveEdits() {
         if let data = try? JSONEncoder().encode(edits) {
             try? data.write(to: Folders.edits, options: .atomic)
@@ -333,6 +348,8 @@ final class Library: ObservableObject {
             }
         }
         saveEdits()
+        let folders = Set(items.map(\.folder))
+        await Task.detached { folders.forEach(removeLeftovers) }.value
         if failed > 0 { errorMessage = "Couldn't delete \(failed) file(s)." }
         await scan()
     }
@@ -363,6 +380,23 @@ final class Library: ObservableObject {
         await scan()
         return moved
     }
+}
+
+/// Removes an album's folder once only covers and small notes are left in it.
+/// Anything else, such as a PDF booklet, keeps the folder.
+private func removeLeftovers(_ folder: String) {
+    guard !["", Folders.music, Folders.books].contains(folder) else { return }
+    let url = Folders.documents.appendingPathComponent(folder)
+    guard let walker = FileManager.default.enumerator(atPath: url.path) else { return }
+    let extras: Set<String> = ["jpg", "jpeg", "png", "gif", "webp", "cue", "log", "nfo", "m3u", "m3u8", "txt",
+                               "sfv", "url", "ini", "db"]
+    while let path = walker.nextObject() as? String {
+        if walker.fileAttributes?[.type] as? FileAttributeType == .typeDirectory { continue }
+        let name = (path as NSString).lastPathComponent
+        guard name.hasPrefix(".") || extras.contains((name as NSString).pathExtension.lowercased()) else { return }
+    }
+    guard (try? FileManager.default.removeItem(at: url)) != nil else { return }
+    removeLeftovers((folder as NSString).deletingLastPathComponent)
 }
 
 /// "Song.mp3", or "Song 2.mp3" if that name is taken.

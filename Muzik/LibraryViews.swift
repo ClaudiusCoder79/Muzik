@@ -16,6 +16,14 @@ struct RootView: View {
                 .tabItem { Label("Audiobooks", systemImage: "book.closed") }
             PodcastsTab(openPlayer: { showPlayer = true })
                 .tabItem { Label("Podcasts", systemImage: "antenna.radiowaves.left.and.right") }
+            RadioTab(openPlayer: { showPlayer = true })
+                .tabItem { Label("Radio", systemImage: "radio") }
+        }
+        .onChange(of: player.episodes) { old, new in
+            downloads.episodesChanged(from: old, to: new, playing: player.current?.id)
+        }
+        .onChange(of: player.current?.id) { _, playing in
+            downloads.deleteFinished(except: playing)
         }
         .sheet(isPresented: $showPlayer) {
             PlayerView()
@@ -58,7 +66,11 @@ struct LibraryTab: View {
     @State private var show = MusicSection.albums
     @State private var isNamingPlaylist = false
     @State private var newName = ""
-    @AppStorage(Library.autoArtworkKey) private var autoArtwork = true
+    @State private var showSettings = false
+    @State private var isSelecting = false
+    @State private var chosen: Set<String> = []
+    @State private var toDelete: [MediaGroup] = []
+    @State private var confirmDelete = false
     @State private var isImporting = false
 
     private let columns = [GridItem(.adaptive(minimum: 150), spacing: 16, alignment: .top)]
@@ -71,21 +83,13 @@ struct LibraryTab: View {
                 .navigationDestination(for: UUID.self) { PlaylistView(id: $0) }
                 .searchable(text: $search)
                 .refreshable { await library.scan() }
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button { isImporting = true } label: { Label("Add files", systemImage: "plus") }
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Menu {
-                            Toggle("Download missing artwork", isOn: $autoArtwork)
-                            Button { library.findMissingArtwork(again: true) } label: {
-                                Label("Look for artwork now", systemImage: "photo.badge.arrow.down")
-                            }
-                        } label: {
-                            Label("Options", systemImage: "ellipsis.circle")
-                        }
-                    }
+                .toolbar { tools }
+                .confirmationDialog(deleteTitle, isPresented: $confirmDelete, titleVisibility: .visible) {
+                    Button("Delete", role: .destructive) { deleteChosen() }
+                } message: {
+                    Text("This removes the files from this device. It can't be undone.")
                 }
+                .sheet(isPresented: $showSettings) { SettingsView() }
                 .alert("New playlist", isPresented: $isNamingPlaylist) {
                     TextField("Name", text: $newName)
                     Button("Create") { playlists.create(newName) }
@@ -105,7 +109,7 @@ struct LibraryTab: View {
 
     @ViewBuilder
     private var content: some View {
-        if (isBooks ? library.books : library.albums).isEmpty {
+        if (isBooks ? library.books : library.albums).isEmpty, show != .playlists {
             ScrollView {
                 EmptyLibrary(isBooks: isBooks, status: library.status)
                     .containerRelativeFrame(.vertical)
@@ -126,13 +130,103 @@ struct LibraryTab: View {
                 scanStatus
                 LazyVGrid(columns: columns, spacing: 20) {
                     ForEach(collections) { item in
-                        NavigationLink(value: item) { CollectionTile(item: item) }
+                        if isSelecting {
+                            Button { toggle(item.id) } label: {
+                                CollectionTile(item: item)
+                                    .overlay(alignment: .topTrailing) { checkmark(chosen.contains(item.id)) }
+                            }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(chosen.contains(item.id) ? .isSelected : [])
+                        } else {
+                            NavigationLink(value: item) { CollectionTile(item: item) }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button(role: .destructive) { ask([item]) } label: {
+                                        Label("Delete", systemImage: "trash")
+                                    }
+                                }
+                        }
                     }
                 }
             }
             .padding(.horizontal)
             .padding(.bottom)
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var tools: some ToolbarContent {
+        if isSelecting {
+            ToolbarItem(placement: .topBarLeading) {
+                Button("Delete (\(chosen.count))", role: .destructive) {
+                    ask(collections.filter { chosen.contains($0.id) })
+                }
+                .tint(.red)
+                .disabled(chosen.isEmpty)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { stopSelecting() }
+            }
+        } else {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { isImporting = true } label: { Label("Add files", systemImage: "plus") }
+            }
+            ToolbarItem(placement: .topBarTrailing) { optionsMenu }
+        }
+    }
+
+    private var optionsMenu: some View {
+        Menu {
+            Button {
+                show = .albums
+                isSelecting = true
+            } label: {
+                Label(isBooks ? "Select books to delete" : "Select albums to delete", systemImage: "checkmark.circle")
+            }
+            Button { library.findMissingArtwork(again: true) } label: {
+                Label("Look for artwork now", systemImage: "photo.badge.arrow.down")
+            }
+            Button { showSettings = true } label: { Label("Settings and backup", systemImage: "gearshape") }
+        } label: {
+            Label("Options", systemImage: "ellipsis.circle")
+        }
+    }
+
+    private func checkmark(_ isChosen: Bool) -> some View {
+        Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
+            .font(.title2)
+            .symbolRenderingMode(.palette)
+            .foregroundStyle(Color.white, isChosen ? Color.brand : Color.white)
+            .shadow(radius: 3)
+            .padding(8)
+    }
+
+    private var deleteTitle: String {
+        if toDelete.count == 1, let only = toDelete.first { return "Delete \"\(only.title)\"?" }
+        return "Delete \(toDelete.count) \(isBooks ? "books" : "albums")?"
+    }
+
+    private func toggle(_ id: String) {
+        if chosen.contains(id) { chosen.remove(id) } else { chosen.insert(id) }
+    }
+
+    private func ask(_ groups: [MediaGroup]) {
+        toDelete = groups
+        confirmDelete = true
+    }
+
+    private func stopSelecting() {
+        isSelecting = false
+        chosen = []
+    }
+
+    private func deleteChosen() {
+        let tracks = toDelete.flatMap(\.tracks)
+        stopSelecting()
+        player.forget(tracks)
+        Task {
+            await library.delete(tracks)
+            playlists.removeTracks(Set(tracks.map(\.id)))
         }
     }
 

@@ -38,12 +38,22 @@ final class Player: ObservableObject {
 
     let clock = PlaybackClock()
 
+    /// What the radio says is playing now, if it says so.
+    @Published private(set) var radioSong: String?
+
+    var titleText: String { radioSong ?? current?.title ?? "" }
+    var artistText: String { radioSong == nil ? (current?.artist ?? "") : (current?.title ?? "") }
+
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
     var isBook: Bool { bookID != nil }
+    var isRadio: Bool { current?.isLive == true }
+    var isVideo: Bool { current?.isVideo == true }
     /// Books and podcasts get skip buttons and speed.
     var isSpoken: Bool { isBook || isPodcast }
 
-    private let player = AVPlayer()
+    let player = AVPlayer()
+    /// True while the big player shows the video, so the small one doesn't.
+    @Published var isBigVideoOpen = false
     private var unshuffledQueue: [Track] = []
     private var pendingSeek: Double?
     private var resumeAfterCall = false
@@ -52,6 +62,7 @@ final class Player: ObservableObject {
     private var timeObserver: Any?
     private var itemWatcher: AnyCancellable?
     private var watchers: Set<AnyCancellable> = []
+    private var radioReader: RadioReader?
     private var chapterTask: Task<Void, Never>?
     private let settings = UserDefaults.standard
 
@@ -72,7 +83,10 @@ final class Player: ObservableObject {
         let savedSpeed = settings.double(forKey: "speed")
         speed = savedSpeed > 0 ? savedSpeed : 1
 
+        // Keep the sound going when the phone is locked during a video.
+        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         watchTime()
+        watchVideoButtons()
         watchSystem()
         setUpLockScreenButtons()
     }
@@ -114,6 +128,33 @@ final class Player: ObservableObject {
         } else {
             index = 0
             load(at: 0, autoplay: true)
+        }
+    }
+
+    // MARK: Radio
+
+    func playRadio(_ station: Track) {
+        if current?.id == station.id {
+            resume()
+            return
+        }
+        saveState()
+        bookID = nil
+        isPodcast = false
+        isShuffled = false
+        queue = [station]
+        unshuffledQueue = queue
+        index = 0
+        load(at: 0, autoplay: true)
+    }
+
+    /// The station stopped sending, or the phone changed network. Connect again,
+    /// unless it only just connected, so it can't go round and round.
+    private func reconnectRadio() {
+        if isPlaying, clock.time > 5 {
+            load(at: 0, autoplay: true)
+        } else {
+            pause()
         }
     }
 
@@ -192,6 +233,19 @@ final class Player: ObservableObject {
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: url.isFileURL])
         let item = AVPlayerItem(asset: asset)
         item.audioTimePitchAlgorithm = .timeDomain
+        radioSong = nil
+        radioReader = nil
+        if isRadio {
+            let reader = RadioReader { [weak self] song in
+                guard let self, self.isRadio else { return }
+                self.radioSong = song
+                self.updateLockScreen()
+            }
+            let output = AVPlayerItemMetadataOutput(identifiers: nil)
+            output.setDelegate(reader, queue: .main)
+            item.add(output)
+            radioReader = reader
+        }
         itemWatcher = item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] status in self?.itemChanged(status) }
@@ -224,7 +278,7 @@ final class Player: ObservableObject {
             isPlaying = false
             pendingSeek = nil
             let name = current?.title ?? "this file"
-            errorMessage = isPodcast
+            errorMessage = isPodcast || isRadio
                 ? "Can't play \"\(name)\". Check your internet connection and try again."
                 : "Can't play \"\(name)\". It may be damaged or copy-protected."
             updateLockScreen()
@@ -239,6 +293,11 @@ final class Player: ObservableObject {
 
     func resume() {
         guard current != nil else { return }
+        if isRadio, !isPlaying {
+            // Join the live programme again, not the place it was paused.
+            load(at: 0, autoplay: true)
+            return
+        }
         isPlaying = true
         if player.currentItem?.status == .failed {
             load(at: clock.time, autoplay: true)
@@ -251,6 +310,14 @@ final class Player: ObservableObject {
     func pause() {
         player.pause()
         isPlaying = false
+        if isRadio {
+            // Let go of the stream, so it stops using data.
+            itemWatcher = nil
+            pendingSeek = nil
+            radioReader = nil
+            radioSong = nil
+            player.replaceCurrentItem(with: nil)
+        }
         saveState()
         updateLockScreen()
     }
@@ -258,17 +325,19 @@ final class Player: ObservableObject {
     private func startAudio() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: isSpoken ? .spokenAudio : .default)
+            try session.setCategory(.playback, mode: isVideo ? .moviePlayback : (isSpoken ? .spokenAudio : .default))
             try session.setActive(true)
         } catch {
             isPlaying = false
             errorMessage = "The iPhone's sound is in use by another app. Try again in a moment."
             return
         }
-        player.rate = Float(isSpoken ? speed : 1)
+        player.defaultRate = Float(isSpoken ? speed : 1)
+        player.rate = player.defaultRate
     }
 
     func seek(to time: Double) {
+        guard !isRadio else { return }
         let target = min(max(0, time), max(0, clock.duration - 0.5))
         clock.time = target
         sleepStopTime = nil
@@ -301,6 +370,7 @@ final class Player: ObservableObject {
     }
 
     func next() {
+        guard !isRadio else { return }
         if isPodcast {
             guard let episode = upNext.first else { return }
             saveState()
@@ -420,6 +490,24 @@ final class Player: ObservableObject {
         }
     }
 
+    /// The video has its own play and pause buttons. Keep ours in step with them.
+    private func watchVideoButtons() {
+        player.publisher(for: \.timeControlStatus)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.isVideo, self.pendingSeek == nil else { return }
+                let isRunning = self.player.timeControlStatus != .paused
+                guard isRunning != self.isPlaying else { return }
+                self.isPlaying = isRunning
+                if !isRunning {
+                    self.clock.time = max(0, self.player.currentTime().seconds)
+                    self.saveState()
+                }
+                self.updateLockScreen()
+            }
+            .store(in: &watchers)
+    }
+
     private func tick() {
         guard isPlaying, pendingSeek == nil else { return }
         let now = player.currentTime().seconds
@@ -441,6 +529,10 @@ final class Player: ObservableObject {
         let stopNow = sleep == .endOfChapter
         if stopNow { setSleep(.off) }
 
+        if isRadio {
+            reconnectRadio()
+            return
+        }
         if isPodcast {
             if let current { setPlayed([current.id], true) }
             if let episode = upNext.first {
@@ -480,6 +572,15 @@ final class Player: ObservableObject {
                 guard let self, let item = note.object as? AVPlayerItem,
                       item === self.player.currentItem else { return }
                 self.trackEnded()
+            }
+            .store(in: &watchers)
+
+        center.publisher(for: .AVPlayerItemFailedToPlayToEndTime)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] note in
+                guard let self, self.isRadio, let item = note.object as? AVPlayerItem,
+                      item === self.player.currentItem else { return }
+                self.reconnectRadio()
             }
             .store(in: &watchers)
 
@@ -595,6 +696,21 @@ final class Player: ObservableObject {
         return min(1, max(0, (before + saved.time) / book.duration))
     }
 
+    // MARK: Backup
+
+    /// Adds what a backup holds to what's here.
+    func restore(progress saved: [String: BookProgress], episodes savedEpisodes: [String: EpisodeState],
+                 upNext savedUpNext: [Track]) {
+        progress.merge(saved) { _, new in new }
+        writeProgress()
+        episodes.merge(savedEpisodes) { _, new in new }
+        writeEpisodes()
+        if upNext.isEmpty {
+            upNext = savedUpNext.filter { $0.id != current?.id }
+            updateUpNext()
+        }
+    }
+
     // MARK: Lock Screen
 
     private func setUpLockScreenButtons() {
@@ -642,8 +758,9 @@ final class Player: ObservableObject {
         let center = MPRemoteCommandCenter.shared()
         center.skipBackwardCommand.isEnabled = isSpoken
         center.skipForwardCommand.isEnabled = isSpoken
-        center.nextTrackCommand.isEnabled = !isSpoken
-        center.previousTrackCommand.isEnabled = !isSpoken
+        center.nextTrackCommand.isEnabled = !isSpoken && !isRadio
+        center.previousTrackCommand.isEnabled = !isSpoken && !isRadio
+        center.changePlaybackPositionCommand.isEnabled = !isRadio
     }
 
     private func updateLockScreen() {
@@ -652,8 +769,9 @@ final class Player: ObservableObject {
             return
         }
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: track.title,
-            MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyTitle: titleText,
+            MPMediaItemPropertyArtist: artistText,
+            MPNowPlayingInfoPropertyIsLiveStream: isRadio,
             MPMediaItemPropertyAlbumTitle: track.album,
             MPMediaItemPropertyPlaybackDuration: clock.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: clock.time,
@@ -664,6 +782,29 @@ final class Player: ObservableObject {
             info[MPMediaItemPropertyArtwork] = lockScreenArtwork(image)
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
+
+/// Listens for song names sent along with a radio stream.
+private final class RadioReader: NSObject, AVPlayerItemMetadataOutputPushDelegate {
+    private let onSong: @MainActor (String?) -> Void
+
+    init(onSong: @escaping @MainActor (String?) -> Void) { self.onSong = onSong }
+
+    func metadataOutput(_ output: AVPlayerItemMetadataOutput,
+                        didOutputTimedMetadataGroups groups: [AVTimedMetadataGroup],
+                        from track: AVPlayerItemTrack?) {
+        let items = groups.flatMap(\.items)
+        let send = onSong
+        Task { @MainActor in
+            for item in items where item.identifier == .icyMetadataStreamTitle
+                || item.identifier == .commonIdentifierTitle {
+                let text = (try? await item.load(.stringValue))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                // Stations send a dash or their own name when no song is playing.
+                let isSong = text.count > 3 && !text.lowercased().hasPrefix("vox fm")
+                send(isSong ? text : nil)
+            }
+        }
     }
 }
 

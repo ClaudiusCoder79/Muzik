@@ -24,6 +24,7 @@ struct PodcastsTab: View {
     @EnvironmentObject private var downloads: EpisodeDownloads
     @State private var section = PodcastSection.shows
     @State private var isAdding = false
+    @State private var showSettings = false
 
     private let columns = [GridItem(.adaptive(minimum: 105), spacing: 10, alignment: .top)]
 
@@ -37,12 +38,16 @@ struct PodcastsTab: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { isAdding = true } label: { Label("Add podcast", systemImage: "plus") }
                     }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+                    }
                 }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if player.current != nil { MiniPlayer(open: openPlayer) }
         }
         .sheet(isPresented: $isAdding) { AddPodcastView() }
+        .sheet(isPresented: $showSettings) { SettingsView() }
     }
 
     @ViewBuilder
@@ -183,6 +188,9 @@ struct EpisodeRow: View {
                                     .accessibilityLabel("Downloaded")
                             } else if let fraction = downloads.progress[item.id] {
                                 Text("Downloading \(Int(fraction * 100))%")
+                            }
+                            if item.episode.isVideo == true {
+                                Image(systemName: "video.fill").accessibilityLabel("Video")
                             }
                             Text(timeText)
                         }

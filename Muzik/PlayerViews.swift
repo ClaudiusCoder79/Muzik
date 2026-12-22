@@ -5,16 +5,24 @@ import SwiftUI
 struct MiniPlayer: View {
     let open: () -> Void
     @EnvironmentObject private var player: Player
+    @State private var isVisible = false
 
     var body: some View {
         HStack(spacing: 12) {
             Button(action: open) {
                 HStack(spacing: 12) {
-                    ArtworkView(name: player.current?.artwork, isBook: player.isBook, corner: 6)
-                        .frame(width: 42, height: 42)
+                    if player.isVideo {
+                        SmallVideo(player: isVisible && !player.isBigVideoOpen ? player.player : nil)
+                            .frame(width: 107, height: 60)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .accessibilityLabel("Video")
+                    } else {
+                        ArtworkView(name: player.current?.artwork, isBook: player.isBook, corner: 6)
+                            .frame(width: 42, height: 42)
+                    }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(player.current?.title ?? "").font(.subheadline.weight(.semibold)).lineLimit(1)
-                        Text(player.current?.artist ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(player.titleText).font(.subheadline.weight(.semibold)).lineLimit(1)
+                        Text(player.artistText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }
@@ -30,18 +38,22 @@ struct MiniPlayer: View {
             }
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
 
-            Button { player.isSpoken ? player.skip(30) : player.next() } label: {
-                Image(systemName: player.isSpoken ? "goforward.30" : "forward.fill")
-                    .font(.title3)
-                    .frame(width: 44, height: 44)
+            if !player.isRadio {
+                Button { player.isSpoken ? player.skip(30) : player.next() } label: {
+                    Image(systemName: player.isSpoken ? "goforward.30" : "forward.fill")
+                        .font(.title3)
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(player.isSpoken ? "Forward 30 seconds" : "Next")
             }
-            .accessibilityLabel(player.isSpoken ? "Forward 30 seconds" : "Next")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .padding(.horizontal, 10)
         .padding(.bottom, 6)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
     }
 }
 
@@ -49,40 +61,92 @@ struct MiniPlayer: View {
 struct PlayerView: View {
     @EnvironmentObject private var player: Player
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var height
     @State private var showList = false
 
     var body: some View {
-        VStack(spacing: 24) {
-            Spacer(minLength: 0)
-            ArtworkView(name: player.current?.artwork, isBook: player.isBook, corner: 20)
-                .frame(maxWidth: 380)
-                .shadow(color: .black.opacity(0.2), radius: 16, y: 8)
-            VStack(spacing: 4) {
-                Text(player.current?.title ?? "")
-                    .font(.title2.bold())
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                Text(subtitle).foregroundStyle(.secondary).lineLimit(1)
-            }
-            TimeBar(clock: player.clock, seek: { player.seek(to: $0) })
-            mainButtons
-            extraButtons
-            Spacer(minLength: 0)
+        content
+        .onAppear { updateVideo() }
+        .onChange(of: player.isVideo) { updateVideo() }
+        .onDisappear {
+            player.isBigVideoOpen = false
+            AppDelegate.allowSideways(false)
         }
-        .padding(.horizontal, 28)
-        .padding(.top, 20)
-        .frame(maxWidth: 520)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .presentationDragIndicator(.visible)
         .sheet(isPresented: $showList) { UpNextView() }
         .onChange(of: player.queue.isEmpty) { _, isEmpty in
             if isEmpty { dismiss() }
         }
     }
 
+    private func updateVideo() {
+        player.isBigVideoOpen = player.isVideo
+        AppDelegate.allowSideways(player.isVideo)
+    }
+
+    /// A video with the phone on its side: show only the picture.
+    private var isSideways: Bool { player.isVideo && height == .compact }
+
+    // The video stays in one place in this stack, so turning the phone doesn't restart it.
+    private var content: some View {
+        VStack(spacing: 24) {
+            if !isSideways { Spacer(minLength: 0) }
+            if player.isVideo {
+                BigVideo(player: player.player)
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: isSideways ? 0 : 14, style: .continuous))
+                    .padding(.horizontal, isSideways ? 0 : -16)
+            } else {
+                ArtworkView(name: player.current?.artwork, isBook: player.isBook, corner: 20)
+                    .frame(maxWidth: 380)
+                    .shadow(color: .black.opacity(0.2), radius: 16, y: 8)
+            }
+            if !isSideways {
+                VStack(spacing: 4) {
+                    Text(player.titleText)
+                        .font(.title2.bold())
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                    Text(subtitle).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if player.isRadio {
+                    Label("Live", systemImage: "dot.radiowaves.left.and.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.brand)
+                    playButton
+                    HStack(spacing: 40) {
+                        sleepMenu
+                        RoutePicker().frame(width: 44, height: 44)
+                    }
+                    .font(.title3)
+                } else {
+                    TimeBar(clock: player.clock, seek: { player.seek(to: $0) })
+                    mainButtons
+                    extraButtons
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, isSideways ? 0 : 28)
+        .padding(.top, isSideways ? 0 : 20)
+        .frame(maxWidth: isSideways ? .infinity : 520)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(isSideways ? Color.black : Color.clear)
+        .ignoresSafeArea(edges: isSideways ? .all : [])
+        .presentationDragIndicator(.visible)
+    }
+
     private var subtitle: String {
         guard let track = player.current else { return "" }
+        if player.isRadio { return player.artistText }
         return [track.artist, track.album].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private var playButton: some View {
+        Button { player.togglePlay() } label: {
+            Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                .font(.system(size: 72))
+        }
+        .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
     }
 
     private var mainButtons: some View {
@@ -99,11 +163,7 @@ struct PlayerView: View {
                 .accessibilityLabel("Back 30 seconds")
                 Spacer()
             }
-            Button { player.togglePlay() } label: {
-                Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 72))
-            }
-            .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
+            playButton
             if player.isSpoken {
                 Spacer()
                 Button { player.skip(30) } label: {
@@ -182,7 +242,9 @@ struct PlayerView: View {
                         player.setSleep(.at(Date().addingTimeInterval(Double(minutes) * 60)))
                     }
                 }
-                Button("End of " + partName) { player.setSleep(.endOfChapter) }
+                if !player.isRadio {
+                    Button("End of " + partName) { player.setSleep(.endOfChapter) }
+                }
                 if player.sleep != .off {
                     Button("Turn off", role: .destructive) { player.setSleep(.off) }
                 }

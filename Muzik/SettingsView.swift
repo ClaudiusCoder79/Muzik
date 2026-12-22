@@ -1,0 +1,141 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Everything Muzik remembers that isn't in your music files.
+struct Backup: Codable {
+    var version = 1
+    var date = Date()
+    var playlists: [Playlist]
+    var edits: [String: TrackEdit]
+    var artwork: [String: Data]
+    var podcasts: [Podcast]
+    var episodes: [String: EpisodeState]
+    var bookProgress: [String: BookProgress]
+    var upNext: [Track]
+}
+
+struct BackupFile: FileDocument {
+    static let readableContentTypes: [UTType] = [.json]
+    let data: Data
+
+    init(data: Data) { self.data = data }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+        self.data = data
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
+struct SettingsView: View {
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var player: Player
+    @EnvironmentObject private var playlists: PlaylistStore
+    @EnvironmentObject private var podcasts: PodcastStore
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage(Library.autoArtworkKey) private var autoArtwork = true
+    @AppStorage("autoDeleteEpisodes") private var autoDelete = true
+    @AppStorage("lastBackup") private var lastBackup = 0.0
+    @State private var file: BackupFile?
+    @State private var isSaving = false
+    @State private var isChoosing = false
+    @State private var message: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Music and audiobooks") {
+                    Toggle("Download missing artwork", isOn: $autoArtwork)
+                }
+                Section {
+                    Toggle("Delete episodes after playing", isOn: $autoDelete)
+                } header: {
+                    Text("Podcasts")
+                } footer: {
+                    Text("Only the downloaded file is deleted. You can still play the episode again or download it again.")
+                }
+                Section {
+                    Button { makeBackup() } label: { Label("Back up now", systemImage: "square.and.arrow.up") }
+                    Button { isChoosing = true } label: {
+                        Label("Restore a backup", systemImage: "arrow.counterclockwise")
+                    }
+                    .fileImporter(isPresented: $isChoosing, allowedContentTypes: [.json]) { restore($0) }
+                    if let message { Text(message).foregroundStyle(.secondary) }
+                } header: {
+                    Text("Backup")
+                } footer: {
+                    Text(backupNote)
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
+            }
+            .fileExporter(isPresented: $isSaving, document: file, contentType: .json,
+                          defaultFilename: "Muzik backup " + Date().formatted(.iso8601.year().month().day())) { result in
+                switch result {
+                case .success:
+                    lastBackup = Date().timeIntervalSince1970
+                    message = "Backup saved."
+                case .failure:
+                    message = "The backup wasn't saved. Try again."
+                }
+                file = nil
+            }
+        }
+    }
+
+    private var backupNote: String {
+        let last = lastBackup > 0
+            ? "Last backup: " + Date(timeIntervalSince1970: lastBackup).formatted(date: .abbreviated, time: .shortened)
+            : "You haven't made a backup yet."
+        return "Saves your playlists, edits, covers, podcasts and your place in books and episodes. "
+            + "Your music and audiobook files aren't included. Save it in iCloud Drive, so it's safe if Muzik is deleted. "
+            + last
+    }
+
+    private func makeBackup() {
+        message = nil
+        player.saveState()
+        let edits = library.allEdits
+        var artwork: [String: Data] = [:]
+        for name in Set(edits.values.compactMap(\.artwork)) {
+            artwork[name] = try? Data(contentsOf: Folders.artwork.appendingPathComponent(name))
+        }
+        // Episode lists load again from the internet, so they aren't needed.
+        let shows = podcasts.podcasts.map { show -> Podcast in
+            var show = show
+            show.episodes = []
+            show.artwork = nil
+            return show
+        }
+        let backup = Backup(playlists: playlists.playlists, edits: edits, artwork: artwork, podcasts: shows,
+                            episodes: player.episodes, bookProgress: player.progress, upNext: player.upNext)
+        guard let data = try? JSONEncoder().encode(backup) else {
+            message = "The backup couldn't be made."
+            return
+        }
+        file = BackupFile(data: data)
+        isSaving = true
+    }
+
+    private func restore(_ result: Result<URL, Error>) {
+        guard case .success(let url) = result else { return }
+        let hasAccess = url.startAccessingSecurityScopedResource()
+        defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url),
+              let backup = try? JSONDecoder().decode(Backup.self, from: data) else {
+            message = "That file isn't a Muzik backup."
+            return
+        }
+        library.restore(edits: backup.edits, artwork: backup.artwork)
+        playlists.restore(backup.playlists)
+        player.restore(progress: backup.bookProgress, episodes: backup.episodes, upNext: backup.upNext)
+        podcasts.restore(backup.podcasts)
+        message = "Backup restored."
+    }
+}

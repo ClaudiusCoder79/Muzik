@@ -9,6 +9,9 @@ final class EpisodeDownloads: NSObject, ObservableObject {
     @Published private(set) var finished: [String: String] = [:]
     @Published var errorMessage: String?
 
+    static let autoDeleteName = "autoDeleteEpisodes"
+    /// Finished episodes whose files can go once nothing is using them.
+    private var toDelete = Set(UserDefaults.standard.stringArray(forKey: "downloadsToDelete") ?? [])
     private var session: URLSession?
 
     override init() {
@@ -53,6 +56,26 @@ final class EpisodeDownloads: NSObject, ObservableObject {
             finished[id] = nil
         }
         save()
+    }
+
+    /// Notices episodes that have just been finished.
+    func episodesChanged(from old: [String: EpisodeState], to new: [String: EpisodeState], playing: String?) {
+        guard UserDefaults.standard.object(forKey: Self.autoDeleteName) as? Bool ?? true else { return }
+        for id in finished.keys {
+            let isPlayed = new[id]?.isPlayed == true
+            if isPlayed, old[id]?.isPlayed != true { toDelete.insert(id) }
+            if !isPlayed { toDelete.remove(id) }
+        }
+        deleteFinished(except: playing)
+    }
+
+    func deleteFinished(except playing: String?) {
+        let ready = toDelete.filter { $0 != playing }
+        if !ready.isEmpty {
+            delete(Array(ready))
+            toDelete.subtract(ready)
+        }
+        UserDefaults.standard.set(Array(toDelete), forKey: "downloadsToDelete")
     }
 
     private func save() { UserDefaults.standard.set(finished, forKey: "downloads") }

@@ -72,6 +72,14 @@ final class PodcastStore: ObservableObject {
         sortAndSave()
     }
 
+    /// Follows the podcasts in a backup. Their episodes and covers load again.
+    func restore(_ saved: [Podcast]) {
+        let known = Set(podcasts.map(\.id))
+        podcasts += saved.filter { !known.contains($0.id) }
+        sortAndSave()
+        Task { await refresh() }
+    }
+
     // MARK: New episodes
 
     func refreshIfNeeded() async {

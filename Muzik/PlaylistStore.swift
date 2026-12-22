@@ -58,6 +58,14 @@ final class PlaylistStore: ObservableObject {
         sortAndSave()
     }
 
+    /// Adds playlists from a backup, replacing any with the same identity.
+    func restore(_ saved: [Playlist]) {
+        let ids = Set(saved.map(\.id))
+        playlists.removeAll { ids.contains($0.id) }
+        playlists += saved
+        sortAndSave()
+    }
+
     private func change(_ id: UUID, _ edit: (inout Playlist) -> Void) {
         guard let position = playlists.firstIndex(where: { $0.id == id }) else { return }
         edit(&playlists[position])
