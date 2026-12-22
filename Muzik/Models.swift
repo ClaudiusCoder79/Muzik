@@ -1,0 +1,82 @@
+import Foundation
+
+/// One audio file.
+struct Track: Codable, Identifiable, Hashable, Sendable {
+    /// Path inside the app's folder, for example "Music/Abba/01 Song.mp3".
+    let id: String
+    let size: Int
+    let modified: Double
+    var title: String
+    var artist: String
+    var albumArtist: String
+    var album: String
+    var trackNumber: Int
+    var discNumber: Int
+    var duration: Double
+    var artwork: String?
+    var isBook: Bool
+
+    var url: URL { Folders.documents.appendingPathComponent(id) }
+    var folder: String { (id as NSString).deletingLastPathComponent }
+}
+
+/// An album or an audiobook: a group of tracks in order.
+struct MediaGroup: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let artist: String
+    let artwork: String?
+    let isBook: Bool
+    let tracks: [Track]
+
+    var duration: Double { tracks.reduce(0) { $0 + $1.duration } }
+}
+
+struct Chapter: Identifiable, Hashable, Sendable {
+    let id: Int
+    let title: String
+    let start: Double
+    let end: Double
+}
+
+/// Where the listener got to in a book.
+struct BookProgress: Codable, Sendable {
+    var trackID: String
+    var time: Double
+}
+
+enum Folders {
+    static let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    static let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    static let artwork = support.appendingPathComponent("Artwork", isDirectory: true)
+    static let index = support.appendingPathComponent("library.json")
+
+    static let music = "Music"
+    static let books = "Audiobooks"
+
+    static func createAll() {
+        let folders = [
+            documents.appendingPathComponent(music, isDirectory: true),
+            documents.appendingPathComponent(books, isDirectory: true),
+            artwork
+        ]
+        for folder in folders {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+    }
+}
+
+/// 75 -> "1:15", 3675 -> "1:01:15"
+func clockText(_ seconds: Double) -> String {
+    guard seconds.isFinite, seconds > 0 else { return "0:00" }
+    let total = Int(seconds)
+    let h = total / 3600, m = (total % 3600) / 60, s = total % 60
+    return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+}
+
+/// 5400 -> "1 hr 30 min"
+func lengthText(_ seconds: Double) -> String {
+    guard seconds.isFinite, seconds > 0 else { return "0 min" }
+    let minutes = max(1, Int(seconds / 60))
+    return minutes >= 60 ? "\(minutes / 60) hr \(minutes % 60) min" : "\(minutes) min"
+}
