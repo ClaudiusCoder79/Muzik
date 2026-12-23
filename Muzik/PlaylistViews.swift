@@ -199,6 +199,7 @@ struct TrackMenu: ViewModifier {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var playlists: PlaylistStore
+    @EnvironmentObject private var listening: ListeningStore
     @State private var isAdding = false
     @State private var isEditing = false
     @State private var confirmDelete = false
@@ -207,6 +208,10 @@ struct TrackMenu: ViewModifier {
         content
             .contextMenu {
                 if !track.isBook {
+                    Button { listening.toggleFavourite(track.id) } label: {
+                        Label(listening.isFavourite(track.id) ? "Remove from Favourites" : "Add to Favourites",
+                              systemImage: listening.isFavourite(track.id) ? "heart.slash" : "heart")
+                    }
                     Button { isAdding = true } label: {
                         Label("Add to playlist", systemImage: "text.badge.plus")
                     }

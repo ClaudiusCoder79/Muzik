@@ -13,6 +13,8 @@ struct PodcastResult: Decodable, Identifiable, Sendable {
 final class PodcastStore: ObservableObject {
     @Published private(set) var podcasts: [Podcast] = []
     @Published private(set) var isRefreshing = false
+    /// How an import from a file is getting on. Nil when none is running.
+    @Published private(set) var importStatus: String?
     @Published var errorMessage: String?
 
     private var lastRefresh = Date.distantPast
@@ -65,6 +67,39 @@ final class PodcastStore: ObservableObject {
         } catch {
             return "Couldn't load this podcast. Check your connection and try again."
         }
+    }
+
+    /// Follows every podcast in a file. Returns what happened, in words.
+    func importList(_ url: URL) async -> String {
+        guard importStatus == nil else { return "An import is already running." }
+        importStatus = "Reading the file…"
+        defer { importStatus = nil }
+        let data = await Task.detached { () -> Data? in
+            let hasAccess = url.startAccessingSecurityScopedResource()
+            defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
+            return try? Data(contentsOf: url)
+        }.value
+        guard let data else { return "That file couldn't be read." }
+        let addresses = Array(PodcastListReader.addresses(in: data).prefix(500))
+        guard !addresses.isEmpty else { return "There are no podcasts in that file. It should be an OPML file, or a list of RSS addresses." }
+
+        var added = 0
+        var known = 0
+        var failed: [String] = []
+        for (number, address) in addresses.enumerated() {
+            importStatus = "Adding podcast \(number + 1) of \(addresses.count)…"
+            if podcast(address) != nil {
+                known += 1
+            } else if await follow(address) == nil {
+                added += 1
+            } else {
+                failed.append(URL(string: address)?.host() ?? address)
+            }
+        }
+        var parts = [added == 1 ? "Added 1 podcast." : "Added \(added) podcasts."]
+        if known > 0 { parts.append("You already followed \(known).") }
+        if !failed.isEmpty { parts.append("Couldn't add \(failed.count): " + failed.joined(separator: ", ")) }
+        return parts.joined(separator: " ")
     }
 
     func unfollow(_ id: String) {

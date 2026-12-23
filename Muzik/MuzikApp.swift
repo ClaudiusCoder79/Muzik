@@ -1,14 +1,34 @@
 import SwiftUI
 
+/// The app's parts. Kept outside the screens, so Siri and Shortcuts can use them
+/// even when no screen is open.
+@MainActor
+final class Services {
+    static let shared = Services()
+
+    let library = Library()
+    let player = Player()
+    let playlists = PlaylistStore()
+    let podcasts = PodcastStore()
+    let stations = StationStore()
+    let downloads = EpisodeDownloads()
+    let listening = ListeningStore()
+
+    private init() {
+        player.onHeard = { [listening] id in listening.heard(id) }
+    }
+}
+
 @main
 struct MuzikApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var library = Library()
-    @StateObject private var player = Player()
-    @StateObject private var playlists = PlaylistStore()
-    @StateObject private var podcasts = PodcastStore()
-    @StateObject private var stations = StationStore()
-    @StateObject private var downloads = EpisodeDownloads()
+    @StateObject private var library = Services.shared.library
+    @StateObject private var player = Services.shared.player
+    @StateObject private var playlists = Services.shared.playlists
+    @StateObject private var podcasts = Services.shared.podcasts
+    @StateObject private var stations = Services.shared.stations
+    @StateObject private var downloads = Services.shared.downloads
+    @StateObject private var listening = Services.shared.listening
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -20,9 +40,14 @@ struct MuzikApp: App {
                 .environmentObject(podcasts)
                 .environmentObject(downloads)
                 .environmentObject(stations)
+                .environmentObject(listening)
                 .tint(Color.brand)
                 .onChange(of: library.tracks) { _, tracks in player.refresh(from: tracks) }
+                // Siri needs to know the names of your stations and playlists.
+                .onChange(of: stations.stations.map(\.name)) { MuzikShortcuts.updateAppShortcutParameters() }
+                .onChange(of: playlists.playlists.map(\.name)) { MuzikShortcuts.updateAppShortcutParameters() }
                 .task {
+                    MuzikShortcuts.updateAppShortcutParameters()
                     player.restoreSession(from: library.tracks)
                 }
         }

@@ -71,6 +71,8 @@ struct PlayerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var height
     @State private var showList = false
+    @State private var showBookmarks = false
+    @EnvironmentObject private var listening: ListeningStore
 
     var body: some View {
         content
@@ -81,6 +83,13 @@ struct PlayerView: View {
             AppDelegate.allowSideways(false)
         }
         .sheet(isPresented: $showList) { UpNextView() }
+        .sheet(isPresented: $showBookmarks) {
+            if let bookID = player.bookID {
+                BookmarksView(bookID: bookID, place: bookPlace) { mark in
+                    player.goTo(trackID: mark.trackID, time: mark.time)
+                }
+            }
+        }
         .alert("Something went wrong", isPresented: Binding(
             get: { player.errorMessage != nil },
             set: { isShown in if !isShown { player.errorMessage = nil } }
@@ -123,6 +132,9 @@ struct PlayerView: View {
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
                     Text(subtitle).foregroundStyle(.secondary).lineLimit(1)
+                    if isSong, let id = player.current?.id {
+                        HeartButton(isOn: listening.isFavourite(id)) { listening.toggleFavourite(id) }
+                    }
                 }
                 if player.isRadio {
                     Label("Live", systemImage: "dot.radiowaves.left.and.right")
@@ -131,6 +143,9 @@ struct PlayerView: View {
                     playButton
                     HStack(spacing: 40) {
                         sleepMenu
+                        if let song = player.radioNow {
+                            SaveSongButton(song: song, station: player.current?.title ?? "")
+                        }
                         RoutePicker().frame(width: 44, height: 44)
                     }
                     .font(.title3)
@@ -149,6 +164,14 @@ struct PlayerView: View {
         .background(isSideways ? Color.black : Color.clear)
         .ignoresSafeArea(edges: isSideways ? .all : [])
         .presentationDragIndicator(.visible)
+    }
+
+    private var isSong: Bool { !player.isSpoken && !player.isRadio && !player.isVideo }
+
+    /// Where the listener is now, for a new bookmark.
+    private var bookPlace: BookmarksView.Spot? {
+        guard let track = player.current else { return nil }
+        return BookmarksView.Spot(trackID: track.id, title: track.title, time: player.clock.time)
     }
 
     private var subtitle: String {
@@ -216,6 +239,14 @@ struct PlayerView: View {
             }
             Spacer()
             sleepMenu
+            if player.isBook {
+                Spacer()
+                Button { showBookmarks = true } label: {
+                    Image(systemName: "bookmark").frame(width: 44, height: 44)
+                }
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Bookmarks")
+            }
             Spacer()
             RoutePicker().frame(width: 44, height: 44)
             Spacer()

@@ -14,6 +14,8 @@ struct Backup: Codable {
     var upNext: [Track]
     /// Missing in backups made before version 1.8.
     var stations: [Station]?
+    /// Missing in backups made before version 2.0.
+    var listening: ListeningStore.Saved?
 }
 
 struct BackupFile: FileDocument {
@@ -38,6 +40,9 @@ struct SettingsView: View {
     @EnvironmentObject private var playlists: PlaylistStore
     @EnvironmentObject private var podcasts: PodcastStore
     @EnvironmentObject private var stations: StationStore
+    @EnvironmentObject private var listening: ListeningStore
+    @AppStorage(Player.evenVolumeKey) private var evenVolume = true
+    @AppStorage(Player.smartRewindKey) private var smartRewind = true
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Library.autoArtworkKey) private var autoArtwork = true
     @AppStorage("autoDeleteEpisodes") private var autoDelete = true
@@ -53,8 +58,16 @@ struct SettingsView: View {
                 Section {
                     LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
                 }
-                Section("Music and audiobooks") {
+                Section {
                     Toggle("Download missing artwork", isOn: $autoArtwork)
+                    Toggle("Even volume", isOn: $evenVolume)
+                        .onChange(of: evenVolume) { player.applyVolume() }
+                    Toggle("Smart rewind in audiobooks", isOn: $smartRewind)
+                } header: {
+                    Text("Music and audiobooks")
+                } footer: {
+                    Text("Even volume turns loud songs down to match quiet ones. It only works on files with ReplayGain tags. "
+                        + "Smart rewind goes back 10 to 30 seconds when you return to a book after a break.")
                 }
                 Section {
                     Toggle("Delete episodes after playing", isOn: $autoDelete)
@@ -99,7 +112,7 @@ struct SettingsView: View {
         let last = lastBackup > 0
             ? "Last backup: " + Date(timeIntervalSince1970: lastBackup).formatted(date: .abbreviated, time: .shortened)
             : "You haven't made a backup yet."
-        return "Saves your playlists, edits, covers, podcasts, radio stations and your place in books and episodes. "
+        return "Saves your playlists, favourites, bookmarks, edits, covers, podcasts, radio stations and your place in books and episodes. "
             + "Your music and audiobook files aren't included. Save it in iCloud Drive, so it's safe if Muzik is deleted. "
             + last
     }
@@ -121,7 +134,7 @@ struct SettingsView: View {
         }
         let backup = Backup(playlists: playlists.playlists, edits: edits, artwork: artwork, podcasts: shows,
                             episodes: player.episodes, bookProgress: player.progress, upNext: player.upNext,
-                            stations: stations.stations)
+                            stations: stations.stations, listening: listening.saved)
         guard let data = try? JSONEncoder().encode(backup) else {
             message = "The backup couldn't be made."
             return
@@ -144,6 +157,7 @@ struct SettingsView: View {
         player.restore(progress: backup.bookProgress, episodes: backup.episodes, upNext: backup.upNext)
         podcasts.restore(backup.podcasts)
         if let saved = backup.stations { stations.restore(saved) }
+        if let saved = backup.listening { listening.restore(saved) }
         message = "Backup restored."
     }
 }

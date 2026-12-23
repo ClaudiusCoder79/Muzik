@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 enum PodcastSection: String, CaseIterable {
     case shows = "Shows", new = "New", started = "Started", downloaded = "Saved"
@@ -447,6 +448,7 @@ struct AddPodcastView: View {
     @State private var loading: Set<String> = []
     @State private var isSearching = false
     @State private var message: String?
+    @State private var isImporting = false
 
     private var isAddress: Bool { search.lowercased().hasPrefix("http") }
 
@@ -456,6 +458,13 @@ struct AddPodcastView: View {
                 if isSearching {
                     ProgressView().frame(maxWidth: .infinity).listRowSeparator(.hidden)
                 }
+                if let status = podcasts.importStatus {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(status).foregroundStyle(.secondary)
+                    }
+                    .listRowSeparator(.hidden)
+                }
                 if let message {
                     Text(message).foregroundStyle(.secondary).listRowSeparator(.hidden)
                 }
@@ -463,9 +472,9 @@ struct AddPodcastView: View {
             }
             .listStyle(.plain)
             .overlay {
-                if results.isEmpty, !isSearching, message == nil {
+                if results.isEmpty, !isSearching, message == nil, podcasts.importStatus == nil {
                     ContentUnavailableView("Find podcasts", systemImage: "magnifyingglass",
-                                           description: Text("Type a name, or paste a podcast's RSS address."))
+                                           description: Text("Type a name, paste an RSS address, or tap From file to import a list."))
                 }
             }
             .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Name or RSS address")
@@ -474,7 +483,18 @@ struct AddPodcastView: View {
             .navigationTitle("Add podcast")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("From file") { isImporting = true }
+                        .disabled(podcasts.importStatus != nil)
+                }
                 ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
+            }
+            // Podcast apps give their lists all sorts of file types, so any file can be chosen.
+            .fileImporter(isPresented: $isImporting, allowedContentTypes: [.xml, .plainText, .data]) { result in
+                guard case .success(let url) = result else { return }
+                message = nil
+                results = []
+                Task { message = await podcasts.importList(url) }
             }
         }
     }

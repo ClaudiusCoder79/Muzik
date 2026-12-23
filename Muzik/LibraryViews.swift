@@ -6,18 +6,19 @@ struct RootView: View {
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var podcasts: PodcastStore
     @EnvironmentObject private var downloads: EpisodeDownloads
+    @EnvironmentObject private var playlists: PlaylistStore
+    @Environment(\.horizontalSizeClass) private var width
     @State private var showPlayer = false
+    @State private var place: Place? = .music
+
+    /// What the iPad's sidebar can show.
+    enum Place: Hashable {
+        case music, books, podcasts, radio, smart(SmartList), playlist(UUID)
+    }
 
     var body: some View {
-        TabView {
-            LibraryTab(isBooks: false, openPlayer: { showPlayer = true })
-                .tabItem { Label("Music", systemImage: "music.note") }
-            LibraryTab(isBooks: true, openPlayer: { showPlayer = true })
-                .tabItem { Label("Audiobooks", systemImage: "book.closed") }
-            PodcastsTab(openPlayer: { showPlayer = true })
-                .tabItem { Label("Podcasts", systemImage: "antenna.radiowaves.left.and.right") }
-            RadioTab(openPlayer: { showPlayer = true })
-                .tabItem { Label("Radio", systemImage: "radio") }
+        Group {
+            if width == .regular { sidebar } else { tabs }
         }
         .onChange(of: player.episodes) { old, new in
             downloads.episodesChanged(from: old, to: new, playing: player.current?.id)
@@ -33,6 +34,72 @@ struct RootView: View {
         } message: {
             Text(currentError ?? "")
         }
+    }
+
+    private func openPlayer() { showPlayer = true }
+
+    private var tabs: some View {
+        TabView {
+            LibraryTab(isBooks: false, openPlayer: openPlayer)
+                .tabItem { Label("Music", systemImage: "music.note") }
+            LibraryTab(isBooks: true, openPlayer: openPlayer)
+                .tabItem { Label("Audiobooks", systemImage: "book.closed") }
+            PodcastsTab(openPlayer: openPlayer)
+                .tabItem { Label("Podcasts", systemImage: "antenna.radiowaves.left.and.right") }
+            RadioTab(openPlayer: openPlayer)
+                .tabItem { Label("Radio", systemImage: "radio") }
+        }
+    }
+
+    private var sidebar: some View {
+        NavigationSplitView {
+            List(selection: $place) {
+                Section {
+                    Label("Music", systemImage: "music.note").tag(Place.music)
+                    Label("Audiobooks", systemImage: "book.closed").tag(Place.books)
+                    Label("Podcasts", systemImage: "antenna.radiowaves.left.and.right").tag(Place.podcasts)
+                    Label("Radio", systemImage: "radio").tag(Place.radio)
+                }
+                Section("Smart lists") {
+                    ForEach(SmartList.allCases) { list in
+                        Label(list.name, systemImage: list.icon).tag(Place.smart(list))
+                    }
+                }
+                if !playlists.playlists.isEmpty {
+                    Section("Playlists") {
+                        ForEach(playlists.playlists) { list in
+                            Label(list.name, systemImage: "music.note.list").tag(Place.playlist(list.id))
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Muzik")
+        } detail: {
+            detail
+        }
+        .onChange(of: playlists.playlists.map(\.id)) { _, ids in
+            // The open playlist was deleted.
+            if case .playlist(let id) = place, !ids.contains(id) { place = .music }
+        }
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        switch place ?? .music {
+        case .music: LibraryTab(isBooks: false, openPlayer: openPlayer).id("music")
+        case .books: LibraryTab(isBooks: true, openPlayer: openPlayer).id("books")
+        case .podcasts: PodcastsTab(openPlayer: openPlayer)
+        case .radio: RadioTab(openPlayer: openPlayer)
+        case .smart(let list): withBar(SmartListView(list: list).id(list))
+        case .playlist(let id): withBar(PlaylistView(id: id).id(id))
+        }
+    }
+
+    private func withBar(_ content: some View) -> some View {
+        NavigationStack { content }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if player.showsBar { MiniPlayer(open: openPlayer) }
+            }
     }
 
     private var currentError: String? {
@@ -86,6 +153,7 @@ struct LibraryTab: View {
                 .navigationTitle(isBooks ? "Audiobooks" : "Music")
                 .navigationDestination(for: MediaGroup.self) { CollectionView(start: $0) }
                 .navigationDestination(for: UUID.self) { PlaylistView(id: $0) }
+                .navigationDestination(for: SmartList.self) { SmartListView(list: $0) }
                 .searchable(text: $search)
                 .refreshable { await library.scan() }
                 .toolbar { tools }
@@ -293,6 +361,21 @@ struct LibraryTab: View {
                 }
             }
             .listRowSeparator(.hidden)
+            if search.isEmpty {
+                ForEach(SmartList.allCases) { list in
+                    NavigationLink(value: list) {
+                        HStack(spacing: 12) {
+                            Image(systemName: list.icon)
+                                .font(.title3)
+                                .foregroundStyle(Color.brand)
+                                .frame(width: 52, height: 52)
+                                .background(Color(.secondarySystemBackground),
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            Text(list.name)
+                        }
+                    }
+                }
+            }
             ForEach(playlists.playlists.filter { search.isEmpty || $0.name.localizedStandardContains(search) }) { list in
                 NavigationLink(value: list.id) {
                     HStack(spacing: 12) {
@@ -474,6 +557,8 @@ struct CollectionView: View {
     @State private var isAdding = false
     @State private var isEditing = false
     @State private var isChoosingArtwork = false
+    @State private var showBookmarks = false
+    @EnvironmentObject private var listening: ListeningStore
 
     /// The latest version, so edits show straight away.
     private var collection: MediaGroup { library.group(containing: start.tracks.first?.id) ?? start }
@@ -495,6 +580,11 @@ struct CollectionView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $isAdding) { AddToPlaylistView(trackIDs: collection.tracks.map(\.id)) }
         .sheet(isPresented: $isEditing) { GroupEditor(group: collection) }
+        .sheet(isPresented: $showBookmarks) {
+            BookmarksView(bookID: collection.id, place: nil) { mark in
+                player.playBook(collection, trackID: mark.trackID, time: mark.time)
+            }
+        }
         .sheet(isPresented: $isChoosingArtwork) { ArtworkChooser(group: collection) }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -520,6 +610,8 @@ struct CollectionView: View {
                 Button { isAdding = true } label: {
                     Label("Add to playlist", systemImage: "text.badge.plus")
                 }
+            } else {
+                Button { showBookmarks = true } label: { Label("Bookmarks", systemImage: "bookmark") }
             }
             Button { isEditing = true } label: { Label("Edit info", systemImage: "pencil") }
             Button { isChoosingArtwork = true } label: { Label("Change artwork", systemImage: "photo") }
@@ -528,6 +620,7 @@ struct CollectionView: View {
                 change(group) {
                     let moved = await library.move(group, toBooks: !group.isBook)
                     playlists.renameTracks(moved)
+                    listening.renameTracks(moved)
                 }
             } label: {
                 Label(collection.isBook ? "Move to Music" : "Move to Audiobooks", systemImage: "folder")

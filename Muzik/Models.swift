@@ -23,6 +23,10 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
     var isLive: Bool? = nil
     /// Other addresses to try if a station's first one doesn't work.
     var spareURLs: [String]? = nil
+    /// How much louder or quieter to play it, in decibels, from its ReplayGain tag.
+    var gain: Double? = nil
+    /// When it came into Muzik.
+    var added: Double? = nil
 
     var url: URL {
         guard let streamURL else { return Folders.documents.appendingPathComponent(id) }
@@ -107,6 +111,7 @@ enum Folders {
     static let edits = support.appendingPathComponent("edits.json")
     static let playlists = support.appendingPathComponent("playlists.json")
 
+    static let listening = support.appendingPathComponent("listening.json")
     static let stations = support.appendingPathComponent("stations.json")
     static let podcasts = support.appendingPathComponent("podcasts.json")
     static let episodes = support.appendingPathComponent("Episodes", isDirectory: true)

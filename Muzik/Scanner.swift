@@ -6,6 +6,7 @@ struct FoundFile: Sendable {
     let id: String
     let size: Int
     let modified: Double
+    let created: Double
 }
 
 /// Finds audio files and reads their tags. Runs in the background.
@@ -25,8 +26,9 @@ enum LibraryScanner {
                   info[.type] as? FileAttributeType == .typeRegular else { continue }
             let size = (info[.size] as? NSNumber)?.intValue ?? 0
             let modified = (info[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let created = (info[.creationDate] as? Date)?.timeIntervalSince1970 ?? modified
             guard size > 0 else { continue }
-            files.append(FoundFile(id: path, size: size, modified: modified))
+            files.append(FoundFile(id: path, size: size, modified: modified, created: created))
         }
         return files.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
     }
@@ -49,6 +51,7 @@ enum LibraryScanner {
             track.discNumber = leadingNumber(tag("DISCNUMBER"))
             track.duration = flac.duration
             genre = tag("GENRE")
+            track.gain = decibels(tag("REPLAYGAIN_ALBUM_GAIN")) ?? decibels(tag("REPLAYGAIN_TRACK_GAIN"))
             picture = flac.picture
         } else {
             let asset = AVURLAsset(url: track.url)
@@ -70,6 +73,8 @@ enum LibraryScanner {
             track.discNumber = await number(all, .id3MetadataPartOfASet, .iTunesMetadataDiscNumber)
             genre = await text(all, .id3MetadataContentType)
             if genre.isEmpty { genre = await text(all, .iTunesMetadataUserGenre) }
+
+            track.gain = await replayGain(all)
 
             if let item = AVMetadataItem.metadataItems(from: common, filteredByIdentifier: .commonIdentifierArtwork).first {
                 picture = try? await item.load(.dataValue)
@@ -93,6 +98,34 @@ enum LibraryScanner {
 
     private static func clean(_ value: String?) -> String {
         (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters))
+    }
+
+    /// "-7.35 dB" -> -7.35
+    private static func decibels(_ value: String) -> Double? {
+        let number = value.trimmingCharacters(in: .whitespaces).prefix { "+-.0123456789".contains($0) }
+        guard let result = Double(number), abs(result) < 60 else { return nil }
+        return result
+    }
+
+    /// The whole album's value if there is one, so songs keep their balance within the album.
+    private static func replayGain(_ items: [AVMetadataItem]) async -> Double? {
+        var album: Double?
+        var song: Double?
+        for item in items {
+            guard let identifier = item.identifier?.rawValue.lowercased(),
+                  identifier.contains("txxx") || identifier.contains("replaygain") else { continue }
+            // MP3 files keep the tag's name beside it, M4A files have it in the identifier.
+            var name = identifier
+            if identifier.contains("txxx") {
+                let extra = (try? await item.load(.extraAttributes)) ?? nil
+                name = (extra?[.info] as? String ?? "").lowercased()
+            }
+            guard name.contains("replaygain"), name.contains("gain"), !name.contains("peak") else { continue }
+            let text = (try? await item.load(.stringValue)) ?? nil
+            guard let value = decibels(text ?? "") else { continue }
+            if name.contains("album") { album = value } else if name.contains("track") { song = value }
+        }
+        return album ?? song
     }
 
     /// "3/12" -> 3

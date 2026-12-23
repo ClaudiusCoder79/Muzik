@@ -31,6 +31,36 @@ struct Podcast: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+/// Finds podcast addresses in a file: an OPML export from another podcast app,
+/// or a plain list with one address on each line.
+final class PodcastListReader: NSObject, XMLParserDelegate {
+    private var found: [String] = []
+
+    static func addresses(in data: Data) -> [String] {
+        let reader = PodcastListReader()
+        let parser = XMLParser(data: data)
+        parser.delegate = reader
+        parser.shouldResolveExternalEntities = false
+        _ = parser.parse()
+        var addresses = reader.found
+
+        let text = String(decoding: data, as: UTF8.self)
+        if addresses.isEmpty, !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
+            addresses = text.components(separatedBy: CharacterSet(charactersIn: " ,;\"\t\r\n"))
+        }
+        var seen = Set<String>()
+        return addresses
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { isWebAddress($0) && seen.insert($0).inserted }
+    }
+
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                qualifiedName: String?, attributes: [String: String]) {
+        guard name.lowercased() == "outline" else { return }
+        for (key, value) in attributes where key.lowercased() == "xmlurl" { found.append(value) }
+    }
+}
+
 /// Reads a podcast's RSS feed.
 final class FeedReader: NSObject, XMLParserDelegate {
     private let address: String

@@ -7,6 +7,7 @@ struct RadioTab: View {
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var stations: StationStore
     @State private var isAdding = false
+    @State private var showSaved = false
     @AppStorage("listRadio") private var isList = true
 
     private let columns = [GridItem(.adaptive(minimum: 150), spacing: 16, alignment: .top)]
@@ -23,6 +24,9 @@ struct RadioTab: View {
                     if isList { EditButton() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
+                    Button { showSaved = true } label: { Label("Find later", systemImage: "bookmark") }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     Button { isAdding = true } label: { Label("Add station", systemImage: "plus") }
                 }
             }
@@ -31,6 +35,7 @@ struct RadioTab: View {
             if player.showsBar { MiniPlayer(open: openPlayer) }
         }
         .sheet(isPresented: $isAdding) { AddStationView() }
+        .sheet(isPresented: $showSaved) { SavedSongsView() }
     }
 
     private var list: some View {
@@ -51,7 +56,7 @@ struct RadioTab: View {
             }
             if player.isRadio, !player.recentSongs.isEmpty {
                 Section("Recently played on " + (player.current?.title ?? "")) {
-                    ForEach(player.recentSongs) { SongRow(song: $0) }
+                    ForEach(player.recentSongs) { SongRow(song: $0, station: player.current?.title ?? "") }
                 }
             }
         }
@@ -78,7 +83,7 @@ struct RadioTab: View {
                     Text("Recently played on " + (player.current?.title ?? ""))
                         .font(.headline)
                         .padding(.top, 12)
-                    ForEach(player.recentSongs) { SongRow(song: $0) }
+                    ForEach(player.recentSongs) { SongRow(song: $0, station: player.current?.title ?? "") }
                 }
             }
             .padding(.horizontal)
@@ -160,8 +165,10 @@ struct StationTile: View {
     }
 }
 
+/// The bookmark keeps a song in Find later.
 struct SongRow: View {
     let song: RadioSong
+    let station: String
 
     var body: some View {
         HStack(spacing: 12) {
@@ -181,6 +188,7 @@ struct SongRow: View {
             }
             Spacer(minLength: 8)
             Text(song.time ?? "").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            SaveSongButton(song: song, station: station)
         }
         .contextMenu {
             Button { UIPasteboard.general.string = song.name } label: {

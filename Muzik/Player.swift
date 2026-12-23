@@ -38,22 +38,23 @@ final class Player: ObservableObject {
 
     let clock = PlaybackClock()
 
-    /// What the radio says is playing now, if it says so.
-    @Published private(set) var radioSong: String?
+    /// The song on the radio now, if the station says so.
+    @Published private(set) var radioNow: RadioSong?
     @Published private(set) var radioCover: String?
     /// True while the radio or a streamed episode is joining, or getting its connection back.
     @Published private(set) var isConnecting = false
 
-    var radioStatus: String { isConnecting ? "Connecting…" : (radioSong ?? "Playing live") }
+    var radioStatus: String { isConnecting ? "Connecting…" : (radioNow?.name ?? "Playing live") }
     /// Newest first.
     @Published private(set) var recentSongs: [RadioSong] = []
 
     var artworkName: String? { isRadio ? (radioCover ?? current?.artwork) : current?.artwork }
 
-    var titleText: String { radioSong ?? current?.title ?? "" }
+    var titleText: String { radioNow?.title ?? current?.title ?? "" }
     var artistText: String {
         if isConnecting { return "Connecting…" }
-        return radioSong == nil ? (current?.artist ?? "") : (current?.title ?? "")
+        guard let radioNow else { return current?.artist ?? "" }
+        return [radioNow.artist, current?.title ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
@@ -66,10 +67,21 @@ final class Player: ObservableObject {
     var isSpoken: Bool { isBook || isPodcast }
 
     /// Plays everything except the radio. Swapped for a new one when a stream is left behind.
-    @Published private(set) var player = AVPlayer()
+    @Published private(set) var player = AVQueuePlayer()
     /// True while the big player shows the video, so the small one doesn't.
     @Published var isBigVideoOpen = false
     private var unshuffledQueue: [Track] = []
+    /// What the main player is playing now, and what's lined up behind it so there's no gap.
+    private var loadedItem: AVPlayerItem?
+    private var preparedItem: AVPlayerItem?
+    private var preparedTrackID: String?
+    /// Told about each song that has been listened to for long enough to count.
+    var onHeard: (@MainActor (String) -> Void)?
+    private var playedTicks = 0
+    private var hasCounted = false
+    /// 1 is full volume. Goes down at the end of the sleep timer.
+    private var fade = 1.0
+    private let shake = ShakeWatcher()
     private var pendingSeek: Double?
     /// True from the moment you move the slider until the player has got there.
     private var isSeeking = false
@@ -105,6 +117,8 @@ final class Player: ObservableObject {
     private var coverTask: Task<Void, Never>?
     /// True once the stream itself has named a song. Then the website isn't needed for that.
     private var streamNamesSongs = false
+    /// True while the station's own song list is answering. It's better than the names in the stream.
+    private var feedWorks = false
     private var chapterTask: Task<Void, Never>?
     private let settings = UserDefaults.standard
 
@@ -163,11 +177,63 @@ final class Player: ObservableObject {
         } else if let saved = progress[book.id],
                   let position = book.tracks.firstIndex(where: { $0.id == saved.trackID }) {
             index = position
-            load(at: saved.time, autoplay: true)
+            load(at: max(0, saved.time - rewindSeconds(book.id)), autoplay: true)
+            markListened()
         } else {
             index = 0
             load(at: 0, autoplay: true)
         }
+    }
+
+    /// Plays a book from a bookmark.
+    func playBook(_ book: MediaGroup, trackID: String, time: Double) {
+        guard let position = book.tracks.firstIndex(where: { $0.id == trackID }) else { return }
+        if bookID != book.id {
+            saveState()
+            bookID = book.id
+            isPodcast = false
+            isShuffled = false
+            queue = book.tracks
+            unshuffledQueue = book.tracks
+        }
+        index = position
+        load(at: time, autoplay: true)
+        markListened()
+    }
+
+    /// Goes to a bookmark in the book that's open now.
+    func goTo(trackID: String, time: Double) {
+        guard isBook, let position = queue.firstIndex(where: { $0.id == trackID }) else { return }
+        index = position
+        load(at: time, autoplay: true)
+        markListened()
+    }
+
+    nonisolated static let smartRewindKey = "smartRewind"
+
+    /// Remembers when each book was last listened to.
+    private func markListened() {
+        guard let bookID else { return }
+        var times = settings.dictionary(forKey: "bookLeftAt") as? [String: Double] ?? [:]
+        times[bookID] = Date().timeIntervalSince1970
+        settings.set(times, forKey: "bookLeftAt")
+    }
+
+    /// The longer you've been away, the further back a book starts.
+    private func rewindSeconds(_ id: String) -> Double {
+        guard settings.object(forKey: Self.smartRewindKey) as? Bool ?? true,
+              let left = (settings.dictionary(forKey: "bookLeftAt") as? [String: Double])?[id] else { return 0 }
+        let minutesAway = (Date().timeIntervalSince1970 - left) / 60
+        if minutesAway < 5 { return 0 }
+        if minutesAway < 60 { return 10 }
+        return minutesAway < 24 * 60 ? 20 : 30
+    }
+
+    /// The book listened to last, for Siri.
+    func lastBook(in books: [MediaGroup]) -> MediaGroup? {
+        let times = settings.dictionary(forKey: "bookLeftAt") as? [String: Double] ?? [:]
+        let started = books.filter { progress[$0.id] != nil }
+        return started.max { (times[$0.id] ?? 0) < (times[$1.id] ?? 0) }
     }
 
     // MARK: Radio
@@ -187,6 +253,7 @@ final class Player: ObservableObject {
         radioAddress = 0
         recentSongs = []
         streamNamesSongs = false
+        feedWorks = false
         load(at: 0, autoplay: true)
     }
 
@@ -216,6 +283,7 @@ final class Player: ObservableObject {
 
     private func connectRadio() {
         guard isRadio, isPlaying else { return }
+        dropOldSleep()
         let addresses = radioAddresses
         guard !addresses.isEmpty, let url = URL(string: addresses[radioAddress % addresses.count]) else {
             radioGaveUp()
@@ -247,6 +315,7 @@ final class Player: ObservableObject {
 
         let fresh = AVPlayer(playerItem: item)
         radioPlayer = fresh
+        applyVolume()
         radioWatcher = item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak item] status in
@@ -261,10 +330,11 @@ final class Player: ObservableObject {
     private func radioTick() {
         guard isRadio, isPlaying else { return }
         if case .at(let date) = sleep, Date() >= date {
-            setSleep(.off)
             pause()
+            setSleep(.off)
             return
         }
+        updateFade(0)
         // No player means it's waiting to try again.
         guard let radioPlayer else { return }
         let now = radioPlayer.currentTime().seconds
@@ -291,9 +361,11 @@ final class Player: ObservableObject {
     private func radioLost() {
         guard isRadio, isPlaying else { return }
         dropRadioPlayer()
-        coverTask?.cancel()
-        radioSong = nil
-        radioCover = nil
+        if !feedWorks {
+            coverTask?.cancel()
+            radioNow = nil
+            radioCover = nil
+        }
         radioRetries += 1
         // A station that never started gets one more try. One that was playing gets more patience.
         let limit = radioHasPlayed ? 6 : max(radioAddresses.count - 1, 1)
@@ -331,7 +403,7 @@ final class Player: ObservableObject {
         songListTask?.cancel()
         coverTask?.cancel()
         dropRadioPlayer()
-        radioSong = nil
+        radioNow = nil
         radioCover = nil
         if isConnecting { isConnecting = false }
     }
@@ -349,29 +421,40 @@ final class Player: ObservableObject {
     }
 
     private func startSongList(_ station: Track) {
-        guard station.id == Station.voxFMID else { return }
+        guard let feed = SongFeed(addresses: radioAddresses) else { return }
         songListTask = Task { [weak self] in
             while !Task.isCancelled {
-                if let list = await VoxSongs.load(), !Task.isCancelled {
-                    self?.useSongList(list)
-                }
-                do { try await Task.sleep(for: .seconds(40)) } catch { return }
+                let update = await feed.load()
+                guard !Task.isCancelled else { return }
+                self?.feedAnswered(update)
+                do { try await Task.sleep(for: .seconds(feed.interval)) } catch { return }
             }
         }
     }
 
-    private func useSongList(_ list: VoxSongs) {
-        guard isRadio else { return }
-        // The same song must never be listed twice: that can upset the list on screen.
-        var seen = Set<String>()
-        let songs = list.recent.filter { seen.insert($0.id).inserted }
-        if !songs.isEmpty { recentSongs = Array(songs.prefix(30)) }
-        if !streamNamesSongs { showSong(list.current) }
+    private func feedAnswered(_ update: SongFeed.Update?) {
+        guard isRadio, isPlaying else { return }
+        feedWorks = update != nil
+        guard let update else { return }
+        for song in update.past { remember(song) }
+        if let song = update.current {
+            remember(RadioSong(title: song.title, artist: song.artist, time: clockNow, image: song.image))
+        }
+        showSong(update.current)
+    }
+
+    private var clockNow: String { Date().formatted(date: .omitted, time: .shortened) }
+
+    /// Adds a song to the list, unless it's one of the last few already there.
+    private func remember(_ song: RadioSong) {
+        guard !recentSongs.prefix(6).contains(where: { $0.name == song.name }) else { return }
+        // The same line must never be listed twice: that can upset the list on screen.
+        recentSongs = Array(([song] + recentSongs.filter { $0.id != song.id }).prefix(40))
     }
 
     /// The stream says "Artist - Title", or its own name between songs.
     private func streamSaid(_ text: String) {
-        guard isRadio, isPlaying, let station = current else { return }
+        guard isRadio, isPlaying, !feedWorks, let station = current else { return }
         let parts = text.components(separatedBy: " - ").map { $0.trimmingCharacters(in: .whitespaces) }
         let isSong = parts.count >= 2 && !parts[0].isEmpty && !parts[1].isEmpty
             && !text.lowercased().hasPrefix(station.title.lowercased())
@@ -381,31 +464,27 @@ final class Player: ObservableObject {
         }
         streamNamesSongs = true
         let song = RadioSong(title: parts.dropFirst().joined(separator: " - "), artist: parts[0],
-                             time: Date().formatted(date: .omitted, time: .shortened), image: nil)
-        // VOX FM's own list has covers, so keep that one.
-        if station.id != Station.voxFMID, recentSongs.first?.name != song.name {
-            recentSongs = Array(([song] + recentSongs).prefix(30))
-        }
+                             time: clockNow, image: nil)
+        remember(song)
         showSong(song)
     }
 
     private func showSong(_ song: RadioSong?) {
-        guard radioSong != song?.name else { return }
-        radioSong = song?.name
+        guard radioNow?.name != song?.name else { return }
+        radioNow = song
         radioCover = nil
         updateLockScreen()
         coverTask?.cancel()
         guard let song else { return }
-        let image = song.image ?? recentSongs.first { $0.name == song.name }?.image
         coverTask = Task { [weak self] in
             var data: Data?
-            if let image { data = try? await ArtworkSearch.fetch(image) }
+            if let image = song.image { data = try? await ArtworkSearch.fetch(image) }
             if data == nil, !Task.isCancelled {
                 data = try? await ArtworkSearch.best(.song, title: song.title, artist: song.artist)
             }
             guard let data, !Task.isCancelled else { return }
             let name = await Task.detached { LibraryScanner.saveArtwork(data, isTemporary: true) }.value
-            guard !Task.isCancelled, let self, self.radioSong == song.name else { return }
+            guard !Task.isCancelled, let self, self.radioNow?.name == song.name else { return }
             self.radioCover = name
             self.updateLockScreen()
         }
@@ -436,7 +515,10 @@ final class Player: ObservableObject {
         playerWatcher = nil
         itemWatcher = nil
         old.pause()
-        player = AVPlayer()
+        player = AVQueuePlayer()
+        loadedItem = nil
+        preparedItem = nil
+        preparedTrackID = nil
         watchPlayer()
         let box = OldPlayer(old)
         DispatchQueue.global(qos: .utility).async { box.close() }
@@ -586,7 +668,7 @@ final class Player: ObservableObject {
         chapterTask?.cancel()
         chapters = []
         leaveCurrentItem()
-        if player.currentItem != nil { player.replaceCurrentItem(with: nil) }
+        put(nil)
         loadedFromWeb = false
         stopStreamWatch()
         pendingSeek = nil
@@ -609,6 +691,8 @@ final class Player: ObservableObject {
         if isRetry {
             isConnecting = true
         } else {
+            playedTicks = 0
+            hasCounted = false
             streamRetries = 0
             streamRetry?.cancel()
             streamRetry = nil
@@ -623,29 +707,154 @@ final class Player: ObservableObject {
 
         // Exact timing means reading the whole file, so only do that for files on this device.
         let url = track.url
-        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: url.isFileURL])
-        let item = AVPlayerItem(asset: asset)
-        item.audioTimePitchAlgorithm = .timeDomain
+        let item = makeItem(url)
         leaveCurrentItem()
         loadedFromWeb = !url.isFileURL
-        itemWatcher = item.publisher(for: \.status)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self, weak item] status in
-                guard let self, let item, item === self.player.currentItem else { return }
-                self.itemChanged(status)
-            }
-        player.replaceCurrentItem(with: item)
+        put(item)
+        watchItem(item)
+        applyVolume()
         watchStream()
         updateButtons()
         updateLockScreen()
         saveSession()
 
+        findChapters(url)
+    }
+
+    private func makeItem(_ url: URL) -> AVPlayerItem {
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: url.isFileURL])
+        let item = AVPlayerItem(asset: asset)
+        item.audioTimePitchAlgorithm = .timeDomain
+        return item
+    }
+
+    private func watchItem(_ item: AVPlayerItem) {
+        itemWatcher = item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] status in
+                guard let self, let item, item === self.loadedItem else { return }
+                self.itemChanged(status)
+            }
+    }
+
+    private func findChapters(_ url: URL) {
         guard url.isFileURL else { return }
         chapterTask = Task { [weak self] in
-            let found = await Self.readChapters(asset)
+            let found = await Self.readChapters(AVURLAsset(url: url))
             guard !Task.isCancelled else { return }
             self?.chapters = found
         }
+    }
+
+    // MARK: No gaps
+    // The next song is lined up shortly before this one ends, so the player can run straight on.
+
+    /// Makes this the only thing in the player.
+    private func put(_ item: AVPlayerItem?) {
+        preparedItem = nil
+        preparedTrackID = nil
+        loadedItem = item
+        player.removeAllItems()
+        if let item { player.insert(item, after: nil) }
+    }
+
+    /// What plays when this one ends by itself.
+    private var followingIndex: Int? {
+        if index + 1 < queue.count { return index + 1 }
+        return repeatMode == .all && !isBook && queue.count > 1 ? 0 : nil
+    }
+
+    private func prepareNext(_ now: Double) {
+        guard preparedItem == nil, !isPodcast, !loadedFromWeb, sleep != .endOfChapter,
+              isBook || repeatMode != .one, clock.duration > 0, clock.duration - now < 15,
+              let loadedItem, let following = followingIndex else { return }
+        let track = queue[following]
+        guard track.streamURL == nil, FileManager.default.fileExists(atPath: track.url.path) else { return }
+        let item = makeItem(track.url)
+        guard player.canInsert(item, after: loadedItem) else { return }
+        player.insert(item, after: loadedItem)
+        preparedItem = item
+        preparedTrackID = track.id
+    }
+
+    /// Call when what comes next has changed.
+    private func dropPrepared() {
+        if let preparedItem { player.remove(preparedItem) }
+        preparedItem = nil
+        preparedTrackID = nil
+    }
+
+    /// The player has run on into the next song. Catch up with it.
+    private func adoptPrepared() -> Bool {
+        guard let item = preparedItem, player.items().contains(item),
+              let following = followingIndex, queue[following].id == preparedTrackID else { return false }
+        preparedItem = nil
+        preparedTrackID = nil
+        index = following
+        loadedItem = item
+        forgetSeek()
+        pendingSeek = nil
+        playedTicks = 0
+        hasCounted = false
+        chapterTask?.cancel()
+        chapters = []
+        clock.time = 0
+        clock.duration = queue[following].duration
+        watchItem(item)
+        applyVolume()
+        updateButtons()
+        updateLockScreen()
+        saveSession()
+        findChapters(queue[following].url)
+        return true
+    }
+
+    // MARK: Volume
+
+    nonisolated static let evenVolumeKey = "evenVolume"
+
+    /// Turns loud albums down to match quiet ones, and fades out at the end of the sleep timer.
+    func applyVolume() {
+        radioPlayer?.volume = Float(fade)
+        var level = fade
+        if settings.object(forKey: Self.evenVolumeKey) as? Bool ?? true, let gain = current?.gain {
+            level *= pow(10, min(0, max(-24, gain)) / 20)
+        }
+        player.volume = Float(level)
+    }
+
+    private func updateFade(_ now: Double) {
+        var secondsLeft: Double?
+        var length = 20.0
+        switch sleep {
+        case .off:
+            break
+        case .at(let date):
+            secondsLeft = date.timeIntervalSinceNow
+        case .endOfChapter:
+            length = 8
+            let end = sleepStopTime ?? clock.duration
+            if end > 0 { secondsLeft = (end - now) / (isSpoken ? speed : 1) }
+        }
+        let level = secondsLeft.map { min(1, max(0.02, $0 / length)) } ?? 1
+        if abs(level - fade) > 0.01 {
+            fade = level
+            applyVolume()
+        }
+        // A shake only counts in the last two minutes, so walking about doesn't set it off.
+        if case .at = sleep, let secondsLeft, secondsLeft < 120 {
+            shake.start { [weak self] in self?.addSleepTime() }
+        }
+    }
+
+    private func addSleepTime() {
+        guard case .at = sleep else { return }
+        setSleep(.at(Date().addingTimeInterval(15 * 60)))
+    }
+
+    /// A timer that ran out while nothing was playing no longer counts.
+    private func dropOldSleep() {
+        if case .at(let date) = sleep, date <= Date() { setSleep(.off) }
     }
 
     private func itemChanged(_ status: AVPlayerItem.Status) {
@@ -653,7 +862,7 @@ final class Player: ObservableObject {
         case .readyToPlay:
             guard let start = pendingSeek else { return }
             pendingSeek = nil
-            if let length = player.currentItem?.duration, length.isNumeric, length.seconds > 0 {
+            if let length = loadedItem?.duration, length.isNumeric, length.seconds > 0 {
                 clock.duration = length.seconds
             }
             if start > 0 { moveTo(start) }
@@ -688,6 +897,11 @@ final class Player: ObservableObject {
             if !isPlaying { load(at: 0, autoplay: true) }
             return
         }
+        if isBook, !isPlaying, let bookID {
+            let back = rewindSeconds(bookID)
+            if back > 0, clock.time > 1 { seek(to: clock.time - back) }
+            markListened()
+        }
         isPlaying = true
         if player.currentItem == nil || player.currentItem?.status == .failed {
             load(at: pendingSeek ?? clock.time, autoplay: true)
@@ -707,11 +921,14 @@ final class Player: ObservableObject {
         streamRetry?.cancel()
         streamRetry = nil
         if isConnecting { isConnecting = false }
+        shake.stop()
         saveState()
+        markListened()
         updateLockScreen()
     }
 
     private func startAudio() {
+        dropOldSleep()
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: isVideo ? .moviePlayback : (isSpoken ? .spokenAudio : .default))
@@ -824,6 +1041,7 @@ final class Player: ObservableObject {
 
     func toggleShuffle() {
         guard !isSpoken, let playing = current else { return }
+        dropPrepared()
         isShuffled.toggle()
         if isShuffled {
             var rest = queue
@@ -838,6 +1056,7 @@ final class Player: ObservableObject {
     }
 
     func cycleRepeat() {
+        dropPrepared()
         switch repeatMode {
         case .off: repeatMode = .all
         case .all: repeatMode = .one
@@ -856,6 +1075,10 @@ final class Player: ObservableObject {
     func setSleep(_ mode: SleepMode) {
         sleep = mode
         sleepStopTime = nil
+        shake.stop()
+        fade = 1
+        applyVolume()
+        if mode == .endOfChapter { dropPrepared() }
         if mode == .endOfChapter, !isPodcast,
            let chapter = chapters.last(where: { $0.start <= clock.time + 0.5 }),
            chapter.id != chapters.last?.id {
@@ -890,7 +1113,7 @@ final class Player: ObservableObject {
     private func clear() {
         leaveCurrentItem()
         stopRadio()
-        if player.currentItem != nil { player.replaceCurrentItem(with: nil) }
+        put(nil)
         loadedFromWeb = false
         stopStreamWatch()
         chapterTask?.cancel()
@@ -939,7 +1162,7 @@ final class Player: ObservableObject {
     }
 
     private func tick() {
-        guard isPlaying, pendingSeek == nil, !isRadio else { return }
+        guard isPlaying, pendingSeek == nil, !isRadio, player.currentItem === loadedItem else { return }
         // The real length can arrive after an episode has started.
         if let length = player.currentItem?.duration, length.isNumeric, length.seconds > 0,
            abs(length.seconds - clock.duration) > 1 {
@@ -953,14 +1176,32 @@ final class Player: ObservableObject {
         clock.time = now
 
         if case .at(let date) = sleep, Date() >= date {
-            setSleep(.off)
+            // Pause first: turning the timer off brings the volume back.
             pause()
-        } else if let stop = sleepStopTime, now >= stop {
             setSleep(.off)
-            pause()
-        } else if Date().timeIntervalSince(lastSave) > 5 {
-            saveState()
+            return
         }
+        if let stop = sleepStopTime, now >= stop {
+            pause()
+            setSleep(.off)
+            return
+        }
+        updateFade(now)
+        countListening()
+        prepareNext(now)
+        if Date().timeIntervalSince(lastSave) > 5 {
+            saveState()
+            markListened()
+        }
+    }
+
+    /// Half a minute of listening, or half of a very short song, counts as played.
+    private func countListening() {
+        guard !isSpoken, !hasCounted, let current else { return }
+        playedTicks += 1
+        guard Double(playedTicks) / 2 >= min(30, max(5, clock.duration / 2)) else { return }
+        hasCounted = true
+        onHeard?(current.id)
     }
 
     private func trackEnded() {
@@ -979,8 +1220,9 @@ final class Player: ObservableObject {
         }
 
         if repeatMode == .one, !isBook, !stopNow {
-            seek(to: 0)
-            startAudio()
+            load(at: 0, autoplay: true)
+        } else if !stopNow, adoptPrepared() {
+            return
         } else if index + 1 < queue.count {
             index += 1
             load(at: 0, autoplay: !stopNow)
@@ -1007,7 +1249,7 @@ final class Player: ObservableObject {
                 guard let self, let item = note.object as? AVPlayerItem else { return }
                 if item === self.radioPlayer?.currentItem {
                     self.radioLost()
-                } else if item === self.player.currentItem {
+                } else if item === self.loadedItem {
                     // A stream that stops well before its end has lost its connection.
                     let isCutShort = self.loadedFromWeb && item.duration.isNumeric
                         && self.clock.time < item.duration.seconds - 30
@@ -1022,7 +1264,7 @@ final class Player: ObservableObject {
                 guard let self, let item = note.object as? AVPlayerItem else { return }
                 if item === self.radioPlayer?.currentItem {
                     self.radioLost()
-                } else if item === self.player.currentItem, self.loadedFromWeb {
+                } else if item === self.loadedItem, self.loadedFromWeb {
                     self.streamLost()
                 }
             }
@@ -1254,11 +1496,24 @@ private final class RadioReader: NSObject, AVPlayerItemMetadataOutputPushDelegat
         let items = groups.flatMap(\.items)
         let send = onText
         Task { @MainActor in
-            for item in items where item.identifier == .icyMetadataStreamTitle
-                || item.identifier == .commonIdentifierTitle {
-                let text = (try? await item.load(.stringValue))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                send(text)
+            func text(_ identifiers: [AVMetadataIdentifier]) async -> String {
+                for item in items {
+                    guard let identifier = item.identifier, identifiers.contains(identifier) else { continue }
+                    let value = (try? await item.load(.stringValue)) ?? nil
+                    let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return trimmed }
+                }
+                return ""
             }
+            let whole = await text([.icyMetadataStreamTitle])
+            if !whole.isEmpty {
+                send(whole)
+                return
+            }
+            // Other kinds of stream send the artist and the title apart.
+            let title = await text([.commonIdentifierTitle, .id3MetadataTitleDescription])
+            let artist = await text([.commonIdentifierArtist, .id3MetadataLeadPerformer])
+            if !title.isEmpty { send(artist.isEmpty ? title : artist + " - " + title) }
         }
     }
 }

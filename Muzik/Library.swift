@@ -55,14 +55,21 @@ final class Library: ObservableObject {
         let onDisk = await Task.detached { LibraryScanner.listFiles() }.value
         var found: [Track] = []
         var newCount = 0
+        // Version 2.0 reads more from each file, so everything is read again once.
+        let isUpToDate = UserDefaults.standard.integer(forKey: "scanVersion") >= 2
 
         for (number, file) in onDisk.enumerated() {
-            if let old = known[file.id], old.size == file.size, old.modified == file.modified {
+            if isUpToDate, let old = known[file.id], old.size == file.size, old.modified == file.modified {
                 found.append(old)
                 continue
             }
             status = "Reading file \(number + 1) of \(onDisk.count)…"
-            let track = await Task.detached { await LibraryScanner.read(file) }.value
+            var track = await Task.detached { await LibraryScanner.read(file) }.value
+            if let old = known[file.id] {
+                track.added = old.added ?? file.created
+            } else {
+                track.added = Date().timeIntervalSince1970
+            }
             found.append(track)
             newCount += 1
         }
@@ -81,6 +88,7 @@ final class Library: ObservableObject {
         rebuild()
         if let data = try? JSONEncoder().encode(found) {
             try? data.write(to: Folders.index, options: .atomic)
+            UserDefaults.standard.set(2, forKey: "scanVersion")
         }
     }
 
