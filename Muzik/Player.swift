@@ -71,6 +71,9 @@ final class Player: ObservableObject {
     @Published var isBigVideoOpen = false
     private var unshuffledQueue: [Track] = []
     private var pendingSeek: Double?
+    /// True from the moment you move the slider until the player has got there.
+    private var isSeeking = false
+    private var seekNumber = 0
     private var resumeAfterCall = false
     private var sleepStopTime: Double?
     private var lastSave = Date.distantPast
@@ -416,6 +419,7 @@ final class Player: ObservableObject {
     /// Stops the main player's current item. A stream's player is swapped for a new one,
     /// so a dead connection is never closed on the thread that draws the screen.
     private func leaveCurrentItem() {
+        forgetSeek()
         itemWatcher = nil
         if loadedFromWeb, player.currentItem != nil {
             swapPlayer()
@@ -425,6 +429,7 @@ final class Player: ObservableObject {
     }
 
     private func swapPlayer() {
+        forgetSeek()
         let old = player
         if let timeObserver { old.removeTimeObserver(timeObserver) }
         timeObserver = nil
@@ -722,7 +727,9 @@ final class Player: ObservableObject {
 
     func seek(to time: Double) {
         guard !isRadio else { return }
-        let target = min(max(0, time), max(0, clock.duration - 0.5))
+        // Some streams don't say how long they are at first. Then only the start is a limit.
+        let end = clock.duration > 0 ? max(0, clock.duration - 0.5) : Double.greatestFiniteMagnitude
+        let target = min(max(0, time), end)
         clock.time = target
         sleepStopTime = nil
         if pendingSeek != nil {
@@ -735,8 +742,33 @@ final class Player: ObservableObject {
     }
 
     private func moveTo(_ time: Double) {
+        seekNumber += 1
+        let number = seekNumber
+        isSeeking = true
+        // Files can be exact. A stream gets there much faster if it may be a second out.
+        let slack = loadedFromWeb ? CMTime(seconds: 1, preferredTimescale: 1000) : CMTime.zero
         player.seek(to: CMTime(seconds: time, preferredTimescale: 1000),
-                    toleranceBefore: .zero, toleranceAfter: .zero)
+                    toleranceBefore: slack, toleranceAfter: slack) { [weak self] finished in
+            Task { @MainActor [weak self] in self?.seekEnded(number, target: time, finished: finished) }
+        }
+    }
+
+    private func seekEnded(_ number: Int, target: Double, finished: Bool) {
+        // A newer move has replaced this one.
+        guard number == seekNumber else { return }
+        isSeeking = false
+        let now = player.currentTime().seconds
+        guard now.isFinite else { return }
+        clock.time = now
+        updateLockScreen()
+        if finished, loadedFromWeb, abs(now - target) > 15 {
+            errorMessage = "This episode's server doesn't allow jumping while streaming. Download the episode first, then the slider will work."
+        }
+    }
+
+    private func forgetSeek() {
+        seekNumber += 1
+        isSeeking = false
     }
 
     /// Jumps by a number of seconds, moving into the next or previous file of a book if needed.
@@ -908,6 +940,14 @@ final class Player: ObservableObject {
 
     private func tick() {
         guard isPlaying, pendingSeek == nil, !isRadio else { return }
+        // The real length can arrive after an episode has started.
+        if let length = player.currentItem?.duration, length.isNumeric, length.seconds > 0,
+           abs(length.seconds - clock.duration) > 1 {
+            clock.duration = length.seconds
+            updateLockScreen()
+        }
+        // Until the player gets there it still reports the old place, which would pull the slider back.
+        guard !isSeeking else { return }
         let now = player.currentTime().seconds
         guard now.isFinite else { return }
         clock.time = now

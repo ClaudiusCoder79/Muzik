@@ -81,6 +81,14 @@ struct PlayerView: View {
             AppDelegate.allowSideways(false)
         }
         .sheet(isPresented: $showList) { UpNextView() }
+        .alert("Something went wrong", isPresented: Binding(
+            get: { player.errorMessage != nil },
+            set: { isShown in if !isShown { player.errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(player.errorMessage ?? "")
+        }
         .onChange(of: player.queue.isEmpty) { _, isEmpty in
             if isEmpty { dismiss() }
         }
@@ -281,28 +289,56 @@ struct PlayerView: View {
 struct TimeBar: View {
     @ObservedObject var clock: PlaybackClock
     let seek: (Double) -> Void
-    @State private var dragTime: Double?
+    /// Goes back to nil by itself, even if iOS cancels the drag, so the bar can't get stuck.
+    @GestureState private var dragTime: Double?
+
+    private var isKnown: Bool { clock.duration > 0 }
 
     var body: some View {
         let length = max(clock.duration, 1)
-        let shown = min(dragTime ?? clock.time, length)
+        let shown = min(max(0, dragTime ?? clock.time), isKnown ? length : clock.time)
+        let fraction = isKnown ? shown / length : 0
         VStack(spacing: 2) {
-            Slider(value: Binding(get: { shown }, set: { dragTime = $0 }), in: 0...length) { isDragging in
-                if !isDragging, let target = dragTime {
-                    seek(target)
-                    dragTime = nil
+            GeometryReader { area in
+                let width = max(area.size.width, 1)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.3)).frame(height: 6)
+                    Capsule().fill(Color.brand).frame(width: width * fraction, height: 6)
+                    Circle()
+                        .fill(Color.brand)
+                        .frame(width: 20, height: 20)
+                        .scaleEffect(dragTime == nil ? 1 : 1.4)
+                        .offset(x: (width - 20) * fraction)
+                        .opacity(isKnown ? 1 : 0)
                 }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 0)
+                        .updating($dragTime) { drag, time, _ in time = place(drag.location.x, width, length) }
+                        .onEnded { drag in seek(place(drag.location.x, width, length)) }
+                )
             }
+            .frame(height: 44)
+            .disabled(!isKnown)
+            .accessibilityElement()
             .accessibilityLabel("Position")
             .accessibilityValue(clockText(shown))
+            .accessibilityAdjustableAction { direction in
+                seek(clock.time + (direction == .increment ? 15 : -15))
+            }
             HStack {
                 Text(clockText(shown))
                 Spacer()
-                Text("-" + clockText(length - shown))
+                Text(isKnown ? "-" + clockText(length - shown) : "--:--")
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
         }
+    }
+
+    private func place(_ x: CGFloat, _ width: CGFloat, _ length: Double) -> Double {
+        Double(min(max(0, x / width), 1)) * length
     }
 }
 

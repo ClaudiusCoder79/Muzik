@@ -41,7 +41,7 @@ struct RootView: View {
 
     private var hasError: Binding<Bool> {
         Binding(
-            get: { currentError != nil },
+            get: { !showPlayer && currentError != nil },
             set: { isShown in
                 if !isShown {
                     library.errorMessage = nil
