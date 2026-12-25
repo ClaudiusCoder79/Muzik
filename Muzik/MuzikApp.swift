@@ -53,11 +53,13 @@ struct MuzikApp: App {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                podcasts.appShown()
                 // Pick up any files copied over since last time.
                 Task { await library.scan() }
                 Task { await podcasts.refreshIfNeeded() }
             } else {
                 player.saveState()
+                if phase == .background { podcasts.appHidden() }
             }
         }
     }

@@ -126,6 +126,8 @@ enum Folders {
 
     static let music = "Music"
     static let books = "Audiobooks"
+    /// Songs added "as single songs". They show under Songs, never as an album.
+    static let singles = music + "/Singles"
 
     static func createAll() {
         let folders = [

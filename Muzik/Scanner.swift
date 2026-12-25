@@ -21,6 +21,8 @@ enum LibraryScanner {
             let parts = path.split(separator: "/")
             // Skip hidden files, including the Files app's own bin.
             guard !parts.contains(where: { $0.hasPrefix(".") }) else { continue }
+            // Files another app has just sent wait in "Inbox" until you say where they go.
+            guard parts.first != "Inbox" else { continue }
             guard audioTypes.contains((path as NSString).pathExtension.lowercased()) else { continue }
             guard let info = walker.fileAttributes,
                   info[.type] as? FileAttributeType == .typeRegular else { continue }

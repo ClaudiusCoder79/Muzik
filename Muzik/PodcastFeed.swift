@@ -97,7 +97,36 @@ final class PodcastListReader: NSObject, XMLParserDelegate {
     }
 }
 
-/// Reads a podcast's RSS feed.
+/// Fetches a podcast's feed. It's saved to a file first, so even a very large feed never has
+/// to fit in the phone's memory, and nothing is waited for for longer than three minutes.
+enum FeedLoader {
+    private static let session: URLSession = {
+        let settings = URLSessionConfiguration.ephemeral
+        settings.timeoutIntervalForRequest = 30
+        settings.timeoutIntervalForResource = 180
+        return URLSession(configuration: settings)
+    }()
+
+    /// Nil if the address isn't a podcast feed. Throws if it couldn't be fetched.
+    static func load(_ url: URL, address: String) async throws -> Podcast? {
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.setValue("Muzik/1.5 (iPhone podcast player)", forHTTPHeaderField: "User-Agent")
+        let (file, response) = try await session.download(for: request)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else { throw URLError(.badServerResponse) }
+        // A real feed is a few megabytes. Anything enormous is something else.
+        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard size <= 80_000_000 else { throw URLError(.dataLengthExceedsMaximum) }
+        return await Task.detached { () -> Podcast? in
+            guard let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return nil }
+            return FeedReader.read(data, address: address)
+        }.value
+    }
+}
+
+/// Reads a podcast's RSS feed. However long the feed is, only a set amount of work is done
+/// for each episode and only the newest episodes are kept.
 final class FeedReader: NSObject, XMLParserDelegate {
     private let address: String
     private var path: [String] = []
@@ -105,6 +134,14 @@ final class FeedReader: NSObject, XMLParserDelegate {
     private var channel: [String: String] = [:]
     private var item: [String: String] = [:]
     private var episodes: [Episode] = []
+    private var itemCount = 0
+    /// Reading stops here, however long the feed is. What's been read by then is kept.
+    private let deadline = Date().addingTimeInterval(60)
+
+    /// The most text kept from one part of the feed, in bytes.
+    private static let textLimit = 100_000
+    private static let notesLimit = 20_000
+    private static let keptEpisodes = 500
 
     private init(address: String) { self.address = address }
 
@@ -112,7 +149,8 @@ final class FeedReader: NSObject, XMLParserDelegate {
     static func read(_ data: Data, address: String) -> Podcast? {
         let reader = FeedReader(address: address)
         // An empty line before the start makes the parser refuse the whole feed.
-        let parser = XMLParser(data: Data(data.drop { [9, 10, 13, 32].contains($0) }))
+        let start = data.firstIndex { ![9, 10, 13, 32].contains($0) } ?? data.endIndex
+        let parser = XMLParser(data: start == data.startIndex ? data : data.subdata(in: start..<data.endIndex))
         parser.delegate = reader
         // Never let a feed pull in other files or addresses.
         parser.shouldResolveExternalEntities = false
@@ -120,14 +158,19 @@ final class FeedReader: NSObject, XMLParserDelegate {
         _ = parser.parse()
         guard let title = reader.channel["title"], !reader.episodes.isEmpty else { return nil }
 
-        var seen = Set<String>()
-        let episodes = reader.episodes
-            .filter { seen.insert($0.id).inserted }
-            .sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
         return Podcast(id: address, title: title, author: reader.channel["itunes:author"] ?? "",
                        about: plainText(reader.channel["description"] ?? reader.channel["itunes:summary"] ?? ""),
                        artworkURL: reader.channel["artwork"], artwork: nil, followedAt: Date(),
-                       episodes: Array(episodes.prefix(500)))
+                       episodes: newest(reader.episodes))
+    }
+
+    /// The newest episodes, newest first, each only once.
+    private static func newest(_ episodes: [Episode]) -> [Episode] {
+        var seen = Set<String>()
+        let sorted = episodes
+            .filter { seen.insert($0.id).inserted }
+            .sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
+        return Array(sorted.prefix(keptEpisodes))
     }
 
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
@@ -151,10 +194,12 @@ final class FeedReader: NSObject, XMLParserDelegate {
         }
     }
 
-    func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if text.utf8.count < Self.textLimit { text += string }
+    }
 
     func parser(_ parser: XMLParser, foundCDATA block: Data) {
-        text += String(decoding: block, as: UTF8.self)
+        if text.utf8.count < Self.textLimit { text += String(decoding: block.prefix(Self.textLimit), as: UTF8.self) }
     }
 
     func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
@@ -163,7 +208,11 @@ final class FeedReader: NSObject, XMLParserDelegate {
         text = ""
 
         if name == "item" {
-            finishItem()
+            // Text made along the way is cleared out after every episode, not at the end of the feed.
+            autoreleasepool { finishItem() }
+            itemCount += 1
+            // Far more than any real podcast has. Stop here and keep what's been read.
+            if itemCount >= 30_000 || Date() > deadline { parser.abortParsing() }
         } else if path.last == "item", !value.isEmpty {
             item[name] = value
         } else if path.last == "channel", !value.isEmpty {
@@ -178,7 +227,7 @@ final class FeedReader: NSObject, XMLParserDelegate {
         let isVideo = item["video"] != nil
         guard let audio = (item["video"] ?? item["audio"])?.trimmingCharacters(in: .whitespacesAndNewlines),
               let url = URL(string: audio), url.scheme?.hasPrefix("http") == true else { return }
-        let notes = item["content:encoded"] ?? item["description"] ?? item["itunes:summary"] ?? ""
+        let notes = Self.shortened(item["content:encoded"] ?? item["description"] ?? item["itunes:summary"] ?? "")
         episodes.append(Episode(
             id: "podcast:" + address + "|" + (item["guid"] ?? audio),
             title: item["title"] ?? "Untitled episode",
@@ -188,6 +237,17 @@ final class FeedReader: NSObject, XMLParserDelegate {
             notes: Self.plainText(notes),
             isVideo: isVideo
         ))
+        // A long-running podcast can list thousands of episodes. The old ones are dropped as it goes.
+        if episodes.count >= Self.keptEpisodes * 3 { episodes = Self.newest(episodes) }
+    }
+
+    /// Episode notes can be whole web pages. The start is enough.
+    private static func shortened(_ html: String) -> String {
+        guard html.utf8.count > notesLimit else { return html }
+        var short = String(decoding: html.utf8.prefix(notesLimit), as: UTF8.self)
+        // Don't leave half a tag at the end.
+        if let open = short.lastIndex(of: "<"), !short[open...].contains(">") { short = String(short[..<open]) }
+        return short
     }
 
     // MARK: Reading values

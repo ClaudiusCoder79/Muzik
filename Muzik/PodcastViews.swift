@@ -344,7 +344,11 @@ struct PodcastView: View {
                     Text("\(show.episodes.count) episodes").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if show.episodes.isEmpty {
+            if podcasts.setAside.contains(show.id) {
+                Text("Muzik closed twice while loading this podcast, so it's left out when podcasts update by themselves. Pull down on the Podcasts screen to try it again.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else if show.episodes.isEmpty {
                 Text("The episodes haven't loaded yet. Pull down on the Podcasts screen to try again.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)

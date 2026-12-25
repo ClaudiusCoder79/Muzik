@@ -10,6 +10,11 @@ struct RootView: View {
     @Environment(\.horizontalSizeClass) private var width
     @State private var showPlayer = false
     @State private var place: Place? = .music
+    @State private var tab = 0
+    /// Songs or folders sent to Muzik from the Share menu, waiting for you to say where they go.
+    @State private var incoming: [URL] = []
+    @State private var incomingHasFolder = false
+    @State private var askIncoming = false
 
     /// What the iPad's sidebar can show.
     enum Place: Hashable {
@@ -34,20 +39,87 @@ struct RootView: View {
         } message: {
             Text(currentError ?? "")
         }
+        .onOpenURL { received($0) }
+        .alert(incomingTitle, isPresented: $askIncoming) {
+            if incomingHasFolder {
+                Button("Album") { addIncoming(asBooks: false, asSingles: false) }
+                Button("Single songs") { addIncoming(asBooks: false, asSingles: true) }
+                Button("Audiobook") { addIncoming(asBooks: true, asSingles: false) }
+            } else {
+                Button("Music") { addIncoming(asBooks: false, asSingles: false) }
+                Button("Audiobooks") { addIncoming(asBooks: true, asSingles: false) }
+            }
+            Button("Cancel", role: .cancel) { forgetIncoming() }
+        } message: {
+            Text(incomingHasFolder
+                 ? "An album keeps the folder together under Albums. Single songs go to the Songs list."
+                 : "Where should it go?")
+        }
     }
 
     private func openPlayer() { showPlayer = true }
 
+    private var incomingTitle: String {
+        if incoming.count == 1, let only = incoming.first { return "Add \"\(only.lastPathComponent)\" to Muzik?" }
+        return "Add \(incoming.count) items to Muzik?"
+    }
+
+    /// A song or a folder was sent to Muzik from the Share menu, or opened with it in the Files app.
+    private func received(_ url: URL) {
+        guard url.isFileURL else { return }
+        // Leave alone what is already in Muzik's own folders.
+        let own = Folders.documents.resolvingSymlinksInPath().path
+        if url.resolvingSymlinksInPath().path.hasPrefix(own + "/"), !isInInbox(url) { return }
+        let hasAccess = url.startAccessingSecurityScopedResource()
+        let isFolder = url.hasDirectoryPath
+            || (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+        if hasAccess { url.stopAccessingSecurityScopedResource() }
+        incoming.append(url)
+        if isFolder { incomingHasFolder = true }
+        guard !askIncoming else { return }
+        if showPlayer {
+            // Let the player slide away first.
+            showPlayer = false
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                askIncoming = true
+            }
+        } else {
+            askIncoming = true
+        }
+    }
+
+    private func addIncoming(asBooks: Bool, asSingles: Bool) {
+        let urls = incoming
+        incoming = []
+        incomingHasFolder = false
+        // Show the screen where the progress is.
+        tab = asBooks ? 1 : 0
+        place = asBooks ? Place.books : Place.music
+        Task { await library.importItems(urls, asBooks: asBooks, asSingles: asSingles) }
+    }
+
+    private func forgetIncoming() {
+        // Clear away the copies iOS made for this.
+        for url in incoming where isInInbox(url) { try? FileManager.default.removeItem(at: url) }
+        incoming = []
+        incomingHasFolder = false
+    }
+
     private var tabs: some View {
-        TabView {
+        TabView(selection: $tab) {
             LibraryTab(isBooks: false, openPlayer: openPlayer)
                 .tabItem { Label("Music", systemImage: "music.note") }
+                .tag(0)
             LibraryTab(isBooks: true, openPlayer: openPlayer)
                 .tabItem { Label("Audiobooks", systemImage: "book.closed") }
+                .tag(1)
             PodcastsTab(openPlayer: openPlayer)
                 .tabItem { Label("Podcasts", systemImage: "antenna.radiowaves.left.and.right") }
+                .tag(2)
             RadioTab(openPlayer: openPlayer)
                 .tabItem { Label("Radio", systemImage: "radio") }
+                .tag(3)
         }
     }
 
@@ -137,6 +209,7 @@ struct LibraryTab: View {
     @State private var isSelecting = false
     @State private var chosen: Set<String> = []
     @State private var toDelete: [MediaGroup] = []
+    @State private var songsToDelete: [Track] = []
     @State private var confirmDelete = false
     @State private var isImporting = false
     @AppStorage("listMusic") private var listMusic = false
@@ -237,14 +310,17 @@ struct LibraryTab: View {
     private var tools: some ToolbarContent {
         if isSelecting {
             ToolbarItem(placement: .topBarLeading) {
-                Button("Delete (\(chosen.count))", role: .destructive) {
-                    ask(collections.filter { chosen.contains($0.id) })
-                }
-                .tint(.red)
-                .disabled(chosen.isEmpty)
+                Button("Delete (\(chosen.count))", role: .destructive) { askChosen() }
+                    .tint(.red)
+                    .disabled(chosen.isEmpty)
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Done") { stopSelecting() }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(hasChosenAll ? "None" : "All") {
+                    chosen = hasChosenAll ? [] : Set(selectable)
+                }
             }
         } else {
             ToolbarItem(placement: .topBarLeading) {
@@ -267,11 +343,17 @@ struct LibraryTab: View {
 
     private var optionsMenu: some View {
         Menu {
-            Button {
-                show = .albums
-                isSelecting = true
-            } label: {
-                Label(isBooks ? "Select books to delete" : "Select albums to delete", systemImage: "checkmark.circle")
+            if selectsSongs {
+                Button { isSelecting = true } label: {
+                    Label("Select songs to delete", systemImage: "checkmark.circle")
+                }
+            } else {
+                Button {
+                    show = .albums
+                    isSelecting = true
+                } label: {
+                    Label(isBooks ? "Select books to delete" : "Select albums to delete", systemImage: "checkmark.circle")
+                }
             }
             Button { library.findMissingArtwork(again: true) } label: {
                 Label("Look for artwork now", systemImage: "photo.badge.arrow.down")
@@ -292,8 +374,30 @@ struct LibraryTab: View {
     }
 
     private var deleteTitle: String {
+        if songsToDelete.count == 1, let only = songsToDelete.first { return "Delete \"\(only.title)\"?" }
+        if !songsToDelete.isEmpty { return "Delete \(songsToDelete.count) songs?" }
         if toDelete.count == 1, let only = toDelete.first { return "Delete \"\(only.title)\"?" }
         return "Delete \(toDelete.count) \(isBooks ? "books" : "albums")?"
+    }
+
+    /// On the Songs list you choose songs. Everywhere else you choose albums or books.
+    private var selectsSongs: Bool { !isBooks && show == .songs }
+
+    /// Everything that can be chosen on the list that is showing.
+    private var selectable: [String] {
+        selectsSongs ? matchingSongs.map(\.id) : collections.map(\.id)
+    }
+
+    private var hasChosenAll: Bool { !selectable.isEmpty && chosen.count >= selectable.count }
+
+    private func askChosen() {
+        if selectsSongs {
+            toDelete = []
+            songsToDelete = library.songs.filter { chosen.contains($0.id) }
+            confirmDelete = true
+        } else {
+            ask(collections.filter { chosen.contains($0.id) })
+        }
     }
 
     private func toggle(_ id: String) {
@@ -301,6 +405,7 @@ struct LibraryTab: View {
     }
 
     private func ask(_ groups: [MediaGroup]) {
+        songsToDelete = []
         toDelete = groups
         confirmDelete = true
     }
@@ -311,7 +416,8 @@ struct LibraryTab: View {
     }
 
     private func deleteChosen() {
-        let tracks = toDelete.flatMap(\.tracks)
+        let tracks = songsToDelete.isEmpty ? toDelete.flatMap(\.tracks) : songsToDelete
+        songsToDelete = []
         stopSelecting()
         player.forget(tracks)
         Task {
@@ -337,13 +443,26 @@ struct LibraryTab: View {
             }
             .listRowSeparator(.hidden)
             ForEach(songs) { song in
-                Button {
-                    player.play(songs, startAt: songs.firstIndex(of: song) ?? 0)
-                } label: {
-                    TrackRow(track: song, number: nil, isCurrent: player.current?.id == song.id)
+                if isSelecting {
+                    Button { toggle(song.id) } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: chosen.contains(song.id) ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(chosen.contains(song.id) ? Color.brand : Color.secondary)
+                            TrackRow(track: song, number: nil, isCurrent: false)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(chosen.contains(song.id) ? .isSelected : [])
+                } else {
+                    Button {
+                        player.play(songs, startAt: songs.firstIndex(of: song) ?? 0)
+                    } label: {
+                        TrackRow(track: song, number: nil, isCurrent: player.current?.id == song.id)
+                    }
+                    .buttonStyle(.plain)
+                    .modifier(TrackMenu(track: song))
                 }
-                .buttonStyle(.plain)
-                .modifier(TrackMenu(track: song))
             }
         }
         .listStyle(.plain)
@@ -399,6 +518,8 @@ struct LibraryTab: View {
             Text("Playlists").tag(MusicSection.playlists)
         }
         .pickerStyle(.segmented)
+        // Finish choosing what to delete before changing lists.
+        .disabled(isSelecting)
     }
 
     @ViewBuilder
@@ -445,7 +566,7 @@ struct EmptyLibrary: View {
                 Label(isBooks ? "No audiobooks yet" : "No music yet",
                       systemImage: isBooks ? "book.closed" : "music.note")
             } description: {
-                Text("Tap + to add files, or copy them into the \(isBooks ? "Audiobooks" : "Music") folder from your computer.")
+                Text("Tap + to add files, share a folder to Muzik from the Files app, or copy them into the \(isBooks ? "Audiobooks" : "Music") folder from your computer.")
             }
         }
     }

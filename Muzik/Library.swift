@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Everything in the app's folder, sorted into albums and books.
 @MainActor
@@ -21,6 +22,9 @@ final class Library: ObservableObject {
     private var artworkTask: Task<Void, Never>?
     private var isScanning = false
     private var scanAgain = false
+    /// Imports waiting their turn. Only one runs at a time.
+    private var waitingImports: [ImportRequest] = []
+    private var isImporting = false
 
     init() {
         Folders.createAll()
@@ -102,7 +106,9 @@ final class Library: ObservableObject {
         let music = tracks.filter { !$0.isBook }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         func isLoose(_ track: Track) -> Bool {
-            track.album.isEmpty && ["", Folders.music].contains(track.folder)
+            // Songs added "as single songs" stay single, whatever their tags say.
+            if track.folder == Folders.singles { return true }
+            return track.album.isEmpty && ["", Folders.music].contains(track.folder)
         }
         allSongs = music
         songs = music.filter(isLoose)
@@ -352,25 +358,47 @@ final class Library: ObservableObject {
 
     // MARK: Changing files
 
-    func importItems(_ urls: [URL], asBooks: Bool) async {
-        status = "Copying files…"
-        let folder = Folders.documents.appendingPathComponent(asBooks ? Folders.books : Folders.music)
-        let failed = await Task.detached { () -> [String] in
-            var failed: [String] = []
-            for url in urls {
-                let hasAccess = url.startAccessingSecurityScopedResource()
-                defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
-                do {
-                    try FileManager.default.copyItem(at: url, to: freeName(for: url.lastPathComponent, in: folder))
-                } catch {
-                    failed.append(url.lastPathComponent)
-                }
+    /// Brings picked or shared files, or whole folders, into Muzik. Files go in one at a time: one
+    /// that is still in iCloud Drive has to be downloaded first, and asking for a whole album at
+    /// once loses most of it and works iCloud very hard. A second import waits for the first.
+    func importItems(_ urls: [URL], asBooks: Bool, asSingles: Bool = false) async {
+        waitingImports.append(ImportRequest(urls: urls, asBooks: asBooks, asSingles: asSingles))
+        guard !isImporting else { return }
+        isImporting = true
+        // A big album from iCloud can take a while, so don't let the screen lock halfway.
+        UIApplication.shared.isIdleTimerDisabled = true
+        var failed: [String] = []
+        var total = 0
+        while !waitingImports.isEmpty {
+            let request = waitingImports.removeFirst()
+            status = "Getting ready…"
+            // Single songs are kept in a folder of their own, so they stay out of the albums.
+            let flat = request.asSingles && !request.asBooks
+            let place = flat ? Folders.singles : (request.asBooks ? Folders.books : Folders.music)
+            let folder = Folders.documents.appendingPathComponent(place)
+            let picked = request.urls
+            let jobs = await Task.detached { () -> [ImportJob] in
+                picked.flatMap { importJobs(for: $0, into: folder, flat: flat) }
+            }.value
+            total += jobs.count
+            for (number, job) in jobs.enumerated() {
+                status = "Copying \(number + 1) of \(jobs.count)…"
+                let worked = await Task.detached { copyIn(job) }.value
+                if !worked { failed.append(job.source.lastPathComponent) }
             }
-            return failed
-        }.value
-        status = nil
-        if !failed.isEmpty { errorMessage = "Couldn't copy: " + failed.joined(separator: ", ") }
-        await scan()
+            status = nil
+            await scan()
+        }
+        UIApplication.shared.isIdleTimerDisabled = false
+        isImporting = false
+        if total == 0 { errorMessage = "Muzik found no songs to add there." }
+        if !failed.isEmpty {
+            let names = failed.prefix(5).joined(separator: ", ")
+            let more = failed.count > 5 ? " and \(failed.count - 5) more" : ""
+            errorMessage = "Couldn't copy \(failed.count) of \(total) files: " + names + more
+                + ". If they're in iCloud Drive, check the internet connection and add them again. "
+                + "Files that are already in Muzik are skipped."
+        }
     }
 
     func delete(_ items: [Track]) async {
@@ -439,6 +467,98 @@ private func removeLeftovers(_ folder: String) {
     }
     guard (try? FileManager.default.removeItem(at: url)) != nil else { return }
     removeLeftovers((folder as NSString).deletingLastPathComponent)
+}
+
+/// One lot of files or folders that was picked or shared, and where it should go.
+private struct ImportRequest {
+    let urls: [URL]
+    let asBooks: Bool
+    let asSingles: Bool
+}
+
+/// iOS puts a copy in "Inbox" when another app sends Muzik a file that can't be read where it is.
+func isInInbox(_ url: URL) -> Bool {
+    let inbox = Folders.documents.appendingPathComponent("Inbox").resolvingSymlinksInPath().path
+    return url.resolvingSymlinksInPath().path.hasPrefix(inbox + "/")
+}
+
+/// One file to bring into Muzik.
+private struct ImportJob: Sendable {
+    /// What was picked. Access to it has to be opened before anything inside can be read.
+    let root: URL
+    let source: URL
+    /// The folder in Muzik that the file goes into.
+    let folder: URL
+}
+
+/// The files to copy for one picked item. A picked folder gives every file inside it.
+/// "Flat" puts just the songs straight into the folder, without the folders they came in.
+private func importJobs(for root: URL, into folder: URL, flat: Bool) -> [ImportJob] {
+    let hasAccess = root.startAccessingSecurityScopedResource()
+    defer { if hasAccess { root.stopAccessingSecurityScopedResource() } }
+    var isFolder: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isFolder), isFolder.boolValue else {
+        return [ImportJob(root: root, source: root, folder: folder)]
+    }
+    let top = flat ? folder : folder.appendingPathComponent(root.lastPathComponent)
+    guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else {
+        return []
+    }
+    var jobs: [ImportJob] = []
+    for case let item as URL in walker {
+        if (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true { continue }
+        var name = item.lastPathComponent
+        // A file that is still in iCloud can be listed as ".Song.mp3.icloud".
+        if name.hasPrefix("."), name.hasSuffix(".icloud") { name = String(name.dropFirst().dropLast(7)) }
+        guard !name.isEmpty, !name.hasPrefix(".") else { continue }
+        if flat, !LibraryScanner.audioTypes.contains((name as NSString).pathExtension.lowercased()) { continue }
+        let parent = item.deletingLastPathComponent()
+        var target = top
+        if !flat, parent.path.hasPrefix(root.path) {
+            let inside = String(parent.path.dropFirst(root.path.count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !inside.isEmpty { target = top.appendingPathComponent(inside) }
+        }
+        jobs.append(ImportJob(root: root, source: parent.appendingPathComponent(name), folder: target))
+    }
+    return jobs
+}
+
+/// Copies one file in. If it's in iCloud Drive (or another storage app) and not on the phone yet,
+/// this waits while it is fetched. A file that's already there with the same size is left alone,
+/// so adding the same album twice doesn't make doubles.
+private func copyIn(_ job: ImportJob) -> Bool {
+    let hasAccess = job.root.startAccessingSecurityScopedResource()
+    defer { if hasAccess { job.root.stopAccessingSecurityScopedResource() } }
+    var worked = false
+    var problem: NSError?
+    let coordinator = NSFileCoordinator()
+    // If a file can't be fetched within ten minutes, give up on it so the rest aren't held up.
+    let giveUp = DispatchWorkItem { coordinator.cancel() }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 600, execute: giveUp)
+    defer { giveUp.cancel() }
+    coordinator.coordinate(readingItemAt: job.source, options: [], error: &problem) { readable in
+        let files = FileManager.default
+        let name = job.source.lastPathComponent
+        let size = (try? readable.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        let existing = job.folder.appendingPathComponent(name)
+        let oldSize = (try? files.attributesOfItem(atPath: existing.path))?[.size] as? NSNumber
+        if let size, let oldSize, oldSize.intValue == size {
+            worked = true
+            return
+        }
+        do {
+            try files.createDirectory(at: job.folder, withIntermediateDirectories: true)
+            try files.copyItem(at: readable, to: freeName(for: name, in: job.folder))
+            worked = true
+        } catch {
+            worked = false
+        }
+    }
+    guard worked, problem == nil else { return false }
+    // The copy iOS left in the Inbox has done its job.
+    if isInInbox(job.source) { try? FileManager.default.removeItem(at: job.source) }
+    return true
 }
 
 /// "Song.mp3", or "Song 2.mp3" if that name is taken.

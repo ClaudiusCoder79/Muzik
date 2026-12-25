@@ -16,8 +16,17 @@ final class PodcastStore: ObservableObject {
     /// How an import from a file is getting on. Nil when none is running.
     @Published private(set) var importStatus: String?
     @Published var errorMessage: String?
+    /// Podcasts that Muzik has twice closed on while loading them. They're only tried again by hand.
+    @Published private(set) var setAside: Set<String> = []
 
-    private var lastRefresh = Date.distantPast
+    nonisolated static let autoRefreshKey = "autoRefreshPodcasts"
+    private static let refreshKey = "podcastsRefreshStarted"
+    private static let strikesKey = "podcastStrikes"
+    private let settings = UserDefaults.standard
+    /// How many times Muzik has closed while loading each podcast.
+    private var strikes: [String: Int] = [:]
+    private var loading: Set<String> = []
+    private var isHidden = false
     private let saving = DispatchQueue(label: "muzik.podcasts", qos: .utility)
 
     init() {
@@ -25,6 +34,18 @@ final class PodcastStore: ObservableObject {
         if let data = try? Data(contentsOf: Folders.podcasts),
            let saved = try? JSONDecoder().decode([Podcast].self, from: data) {
             podcasts = saved
+        }
+        strikes = settings.dictionary(forKey: Self.strikesKey) as? [String: Int] ?? [:]
+        setAside = Set(strikes.filter { $0.value >= 2 }.keys)
+        // Say so once, when a podcast is first set aside.
+        let fresh = podcasts.filter { strikes[$0.id] == 2 }
+        if !fresh.isEmpty {
+            for show in fresh { strikes[show.id] = 3 }
+            settings.set(strikes, forKey: Self.strikesKey)
+            let names = fresh.map { "\"" + $0.title + "\"" }.joined(separator: ", ")
+            errorMessage = "Muzik closed twice while loading " + names
+                + ", so it's now left out when podcasts update by themselves. Everything else works as usual. "
+                + "To try it again, pull down on the Podcasts screen."
         }
     }
 
@@ -122,6 +143,9 @@ final class PodcastStore: ObservableObject {
     func unfollow(_ id: String) {
         podcasts.removeAll { $0.id == id }
         sortAndSave()
+        strikes[id] = nil
+        settings.set(strikes, forKey: Self.strikesKey)
+        if setAside.contains(id) { setAside.remove(id) }
     }
 
     /// Follows the podcasts in a backup. Their episodes and covers load again.
@@ -138,67 +162,96 @@ final class PodcastStore: ObservableObject {
 
     // MARK: New episodes
 
+    /// Called when Muzik comes to the screen. The time is counted from when the last update began,
+    /// and remembered between starts, so trouble while updating can't repeat every time Muzik opens.
     func refreshIfNeeded() async {
-        guard Date().timeIntervalSince(lastRefresh) > 30 * 60 else { return }
+        guard settings.object(forKey: Self.autoRefreshKey) as? Bool ?? true else { return }
+        let last = settings.double(forKey: Self.refreshKey)
+        guard Date().timeIntervalSince1970 - last > 30 * 60 else { return }
         await refresh(showErrors: false)
     }
 
+    /// `showErrors` is true when the listener asked for it by pulling down. Then everything is tried.
     func refresh(showErrors: Bool = true) async {
         guard !isRefreshing, !podcasts.isEmpty else { return }
         isRefreshing = true
-        let failed = await load(podcasts)
-        lastRefresh = Date()
+        settings.set(Date().timeIntervalSince1970, forKey: Self.refreshKey)
+        let shows = showErrors ? podcasts : podcasts.filter { !setAside.contains($0.id) }
+        let failed = await load(shows)
         isRefreshing = false
         if showErrors, !failed.isEmpty { errorMessage = "Couldn't update: " + failed.joined(separator: ", ") }
     }
 
     // MARK: Helpers
 
-    /// Loads these podcasts again, a few at a time. Returns the names of the ones that failed.
+    /// Loads these podcasts again, one after the other. Returns the names of the ones that failed.
     private func load(_ shows: [Podcast], progress: ((Int) -> Void)? = nil) async -> [String] {
         var failed: [String] = []
-        await withTaskGroup(of: (Podcast, Podcast?).self) { group in
-            var next = 0
-            while next < min(5, shows.count) {
-                let show = shows[next]
-                group.addTask { (show, await Self.fetch(show)) }
-                next += 1
+        for (number, old) in shows.enumerated() {
+            // It may have been unfollowed while the ones before it were loading.
+            guard podcast(old.id) != nil else { continue }
+            started(old.id)
+            let new = await Self.fetch(old)
+            finished(old.id)
+            if let new {
+                if let position = podcasts.firstIndex(where: { $0.id == old.id }) { podcasts[position] = new }
+            } else {
+                failed.append(old.title)
             }
-            var done = 0
-            while let (old, new) = await group.next() {
-                if let new {
-                    // It may have been unfollowed while this was loading.
-                    if let position = podcasts.firstIndex(where: { $0.id == old.id }) { podcasts[position] = new }
-                } else {
-                    failed.append(old.title)
-                }
-                done += 1
-                progress?(done)
-                if next < shows.count {
-                    let show = shows[next]
-                    group.addTask { (show, await Self.fetch(show)) }
-                    next += 1
-                }
-            }
+            progress?(number + 1)
         }
         sortAndSave()
         return failed
     }
 
-    /// The podcast as it is now. Tries twice, then gives nil.
+    /// The podcast as it is now, or nil if it couldn't be loaded.
     private nonisolated static func fetch(_ old: Podcast) async -> Podcast? {
-        guard let url = URL(string: old.id) else { return nil }
-        for _ in 0..<2 {
-            guard let feed = try? await readFeed(url, address: old.id) else { continue }
-            var new = feed
-            new.followedAt = old.followedAt
-            new.artwork = old.artwork
-            if old.artwork == nil || new.artworkURL != old.artworkURL {
-                new.artwork = await downloadArtwork(new.artworkURL) ?? old.artwork
-            }
-            return new
+        guard let url = URL(string: old.id), let feed = try? await readFeed(url, address: old.id) else { return nil }
+        var new = feed
+        new.followedAt = old.followedAt
+        new.artwork = old.artwork
+        if old.artwork == nil || new.artworkURL != old.artworkURL {
+            new.artwork = await downloadArtwork(new.artworkURL) ?? old.artwork
         }
-        return nil
+        return new
+    }
+
+    // MARK: Trouble
+    // A note is kept while each podcast loads with Muzik on the screen. If Muzik closes before
+    // the note is removed, it's still there at the next start. After two such times the podcast
+    // is set aside, so one bad feed can't stop the app again and again.
+
+    private func started(_ id: String) {
+        loading.insert(id)
+        guard !isHidden else { return }
+        strikes[id, default: 0] += 1
+        settings.set(strikes, forKey: Self.strikesKey)
+    }
+
+    private func finished(_ id: String) {
+        loading.remove(id)
+        strikes[id] = nil
+        settings.set(strikes, forKey: Self.strikesKey)
+        if setAside.contains(id) { setAside.remove(id) }
+    }
+
+    /// Call when Muzik leaves the screen. iOS may close it at any time after that, and that isn't trouble.
+    func appHidden() {
+        guard !isHidden else { return }
+        isHidden = true
+        for id in loading {
+            let count = (strikes[id] ?? 1) - 1
+            strikes[id] = count > 0 ? count : nil
+        }
+        if !loading.isEmpty { settings.set(strikes, forKey: Self.strikesKey) }
+    }
+
+    /// Call when Muzik is back on the screen.
+    func appShown() {
+        guard isHidden else { return }
+        isHidden = false
+        for id in loading { strikes[id, default: 0] += 1 }
+        if !loading.isEmpty { settings.set(strikes, forKey: Self.strikesKey) }
     }
 
     private func sortAndSave() {
@@ -211,8 +264,7 @@ final class PodcastStore: ObservableObject {
     }
 
     private nonisolated static func readFeed(_ url: URL, address: String) async throws -> Podcast? {
-        let data = try await download(url)
-        return await Task.detached { FeedReader.read(data, address: address) }.value
+        try await FeedLoader.load(url, address: address)
     }
 
     private nonisolated static func downloadArtwork(_ address: String?) async -> String? {

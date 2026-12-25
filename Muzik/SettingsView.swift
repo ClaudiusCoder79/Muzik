@@ -47,6 +47,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Library.autoArtworkKey) private var autoArtwork = true
     @AppStorage("autoDeleteEpisodes") private var autoDelete = true
+    @AppStorage(PodcastStore.autoRefreshKey) private var autoRefresh = true
     @AppStorage("lastBackup") private var lastBackup = 0.0
     @State private var file: BackupFile?
     @State private var isSaving = false
@@ -76,6 +77,7 @@ struct SettingsView: View {
                     Text("Adds a lyrics button to the player. When you open the lyrics, the song's title and artist are sent to LRCLIB, a free lyrics library.")
                 }
                 Section {
+                    Toggle("Look for new episodes when Muzik opens", isOn: $autoRefresh)
                     Toggle("Delete episodes after playing", isOn: $autoDelete)
                 } header: {
                     Text("Podcasts")
