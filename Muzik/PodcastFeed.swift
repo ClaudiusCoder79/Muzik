@@ -34,30 +34,66 @@ struct Podcast: Codable, Identifiable, Hashable, Sendable {
 /// Finds podcast addresses in a file: an OPML export from another podcast app,
 /// or a plain list with one address on each line.
 final class PodcastListReader: NSObject, XMLParserDelegate {
-    private var found: [String] = []
+    struct Entry: Sendable {
+        let address: String
+        let title: String
+    }
 
-    static func addresses(in data: Data) -> [String] {
+    private var found: [Entry] = []
+
+    static func entries(in data: Data) -> [Entry] {
         let reader = PodcastListReader()
         let parser = XMLParser(data: data)
         parser.delegate = reader
         parser.shouldResolveExternalEntities = false
-        _ = parser.parse()
-        var addresses = reader.found
+        let isWhole = parser.parse()
+        var entries = reader.found
 
-        let text = String(decoding: data, as: UTF8.self)
-        if addresses.isEmpty, !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
-            addresses = text.components(separatedBy: CharacterSet(charactersIn: " ,;\"\t\r\n"))
+        if !isWhole {
+            let text = String(decoding: data, as: UTF8.self)
+            let isXML = text.range(of: "<outline", options: .caseInsensitive) != nil
+            // A mistake in the file stops the reader there, so pick out the rest by hand.
+            let addresses = isXML ? quotedAddresses(in: text)
+                : text.components(separatedBy: CharacterSet(charactersIn: " ,;\"\t\r\n"))
+            entries += addresses.map { Entry(address: $0, title: "") }
         }
         var seen = Set<String>()
-        return addresses
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { isWebAddress($0) && seen.insert($0).inserted }
+        return entries.compactMap { entry in
+            let address = webAddress(entry.address)
+            guard isWebAddress(address), seen.insert(address).inserted else { return nil }
+            let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return Entry(address: address, title: title.isEmpty ? URL(string: address)?.host() ?? address : title)
+        }
+    }
+
+    /// Everything written as xmlUrl="…"
+    private static func quotedAddresses(in text: String) -> [String] {
+        guard let pattern = try? NSRegularExpression(pattern: "xmlurl\\s*=\\s*[\"']([^\"']+)[\"']",
+                                                     options: .caseInsensitive) else { return [] }
+        return pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            Range(match.range(at: 1), in: text).map { text[$0].replacingOccurrences(of: "&amp;", with: "&") }
+        }
+    }
+
+    /// Some apps write feed:// or pcast:// in place of http://
+    private static func webAddress(_ text: String) -> String {
+        let address = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = address.lowercased()
+        for start in ["feed://", "pcast://", "itpc://"] where lower.hasPrefix(start) {
+            return "http://" + address.dropFirst(start.count)
+        }
+        if lower.hasPrefix("feed:http") { return String(address.dropFirst(5)) }
+        return address
     }
 
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
                 qualifiedName: String?, attributes: [String: String]) {
         guard name.lowercased() == "outline" else { return }
-        for (key, value) in attributes where key.lowercased() == "xmlurl" { found.append(value) }
+        var values: [String: String] = [:]
+        for (key, value) in attributes { values[key.lowercased()] = value }
+        if let address = values["xmlurl"] {
+            found.append(Entry(address: address, title: values["text"] ?? values["title"] ?? ""))
+        }
     }
 }
 
@@ -75,7 +111,8 @@ final class FeedReader: NSObject, XMLParserDelegate {
     /// Nil if this isn't a podcast feed.
     static func read(_ data: Data, address: String) -> Podcast? {
         let reader = FeedReader(address: address)
-        let parser = XMLParser(data: data)
+        // An empty line before the start makes the parser refuse the whole feed.
+        let parser = XMLParser(data: Data(data.drop { [9, 10, 13, 32].contains($0) }))
         parser.delegate = reader
         // Never let a feed pull in other files or addresses.
         parser.shouldResolveExternalEntities = false

@@ -38,7 +38,8 @@ struct PodcastsTab: View {
             content
                 .navigationTitle("Podcasts")
                 .navigationDestination(for: String.self) { PodcastView(id: $0) }
-                .refreshable { await podcasts.refresh() }
+                // In a task of its own, so redrawing the list can't cancel it halfway.
+                .refreshable { await Task { await podcasts.refresh() }.value }
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         if section == .shows, !podcasts.podcasts.isEmpty { LayoutButton(isList: $isList) }
@@ -81,6 +82,9 @@ struct PodcastsTab: View {
                                 .buttonStyle(.plain)
                         }
                     }
+                    Text(podcasts.podcasts.count == 1 ? "1 podcast" : "\(podcasts.podcasts.count) podcasts")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal)
                 .padding(.bottom)
@@ -340,6 +344,11 @@ struct PodcastView: View {
                     Text("\(show.episodes.count) episodes").font(.caption).foregroundStyle(.secondary)
                 }
             }
+            if show.episodes.isEmpty {
+                Text("The episodes haven't loaded yet. Pull down on the Podcasts screen to try again.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
             if !show.about.isEmpty {
                 Text(show.about)
                     .font(.subheadline)
@@ -445,7 +454,6 @@ struct AddPodcastView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
     @State private var results: [PodcastResult] = []
-    @State private var loading: Set<String> = []
     @State private var isSearching = false
     @State private var message: String?
     @State private var isImporting = false
@@ -518,10 +526,8 @@ struct AddPodcastView: View {
                     .font(.title2)
                     .foregroundStyle(Color.brand)
                     .accessibilityLabel("Following")
-            } else if loading.contains(result.id) {
-                ProgressView()
             } else {
-                Button { follow(result.id) } label: {
+                Button { follow(result) } label: {
                     Image(systemName: "plus.circle").font(.title2).frame(width: 44, height: 44)
                 }
                 .buttonStyle(.borderless)
@@ -551,12 +557,10 @@ struct AddPodcastView: View {
         }
     }
 
-    private func follow(_ address: String) {
-        loading.insert(address)
-        message = nil
+    private func follow(_ result: PodcastResult) {
         Task {
-            message = await podcasts.follow(address)
-            loading.remove(address)
+            // Following another one mustn't wipe out what went wrong with this one.
+            if let problem = await podcasts.follow(result) { message = problem }
         }
     }
 }

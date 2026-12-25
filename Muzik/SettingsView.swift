@@ -42,6 +42,7 @@ struct SettingsView: View {
     @EnvironmentObject private var stations: StationStore
     @EnvironmentObject private var listening: ListeningStore
     @AppStorage(Player.evenVolumeKey) private var evenVolume = true
+    @AppStorage(LyricsView.key) private var lyricsOn = true
     @AppStorage(Player.smartRewindKey) private var smartRewind = true
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Library.autoArtworkKey) private var autoArtwork = true
@@ -68,6 +69,11 @@ struct SettingsView: View {
                 } footer: {
                     Text("Even volume turns loud songs down to match quiet ones. It only works on files with ReplayGain tags. "
                         + "Smart rewind goes back 10 to 30 seconds when you return to a book after a break.")
+                }
+                Section {
+                    Toggle("Lyrics", isOn: $lyricsOn)
+                } footer: {
+                    Text("Adds a lyrics button to the player. When you open the lyrics, the song's title and artist are sent to LRCLIB, a free lyrics library.")
                 }
                 Section {
                     Toggle("Delete episodes after playing", isOn: $autoDelete)

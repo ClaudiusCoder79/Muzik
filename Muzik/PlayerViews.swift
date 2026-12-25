@@ -72,6 +72,8 @@ struct PlayerView: View {
     @Environment(\.verticalSizeClass) private var height
     @State private var showList = false
     @State private var showBookmarks = false
+    @State private var showLyrics = false
+    @AppStorage(LyricsView.key) private var lyricsOn = true
     @EnvironmentObject private var listening: ListeningStore
 
     var body: some View {
@@ -83,6 +85,7 @@ struct PlayerView: View {
             AppDelegate.allowSideways(false)
         }
         .sheet(isPresented: $showList) { UpNextView() }
+        .sheet(isPresented: $showLyrics) { LyricsView() }
         .sheet(isPresented: $showBookmarks) {
             if let bookID = player.bookID {
                 BookmarksView(bookID: bookID, place: bookPlace) { mark in
@@ -133,7 +136,10 @@ struct PlayerView: View {
                         .lineLimit(2)
                     Text(subtitle).foregroundStyle(.secondary).lineLimit(1)
                     if isSong, let id = player.current?.id {
-                        HeartButton(isOn: listening.isFavourite(id)) { listening.toggleFavourite(id) }
+                        HStack(spacing: 24) {
+                            HeartButton(isOn: listening.isFavourite(id)) { listening.toggleFavourite(id) }
+                            if lyricsOn { lyricsButton }
+                        }
                     }
                 }
                 if player.isRadio {
@@ -141,10 +147,11 @@ struct PlayerView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Color.brand)
                     playButton
-                    HStack(spacing: 40) {
+                    HStack(spacing: 28) {
                         sleepMenu
                         if let song = player.radioNow {
                             SaveSongButton(song: song, station: player.current?.title ?? "")
+                            if lyricsOn { lyricsButton }
                         }
                         RoutePicker().frame(width: 44, height: 44)
                     }
@@ -178,6 +185,14 @@ struct PlayerView: View {
         guard let track = player.current else { return "" }
         if player.isRadio || player.isConnecting { return player.artistText }
         return [track.artist, track.album].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private var lyricsButton: some View {
+        Button { showLyrics = true } label: {
+            Image(systemName: "quote.bubble").font(.title3).frame(width: 44, height: 44)
+        }
+        .foregroundStyle(.secondary)
+        .accessibilityLabel("Lyrics")
     }
 
     private var playButton: some View {
