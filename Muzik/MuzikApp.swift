@@ -32,6 +32,7 @@ struct MuzikApp: App {
     @StateObject private var downloads = Services.shared.downloads
     @StateObject private var listening = Services.shared.listening
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(Theme.key) private var theme = Theme.system
 
     var body: some Scene {
         WindowGroup {
@@ -45,6 +46,7 @@ struct MuzikApp: App {
                 .environmentObject(stations)
                 .environmentObject(listening)
                 .tint(Color.brand)
+                .background(ThemeSetter(theme: theme))
                 .onChange(of: library.tracks) { _, tracks in player.refresh(from: tracks) }
                 // Siri needs to know the names of your stations and playlists.
                 .onChange(of: stations.stations.map(\.name)) { MuzikShortcuts.updateAppShortcutParameters() }

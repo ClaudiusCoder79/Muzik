@@ -44,6 +44,7 @@ struct SettingsView: View {
     @EnvironmentObject private var podcasts: PodcastStore
     @EnvironmentObject private var stations: StationStore
     @EnvironmentObject private var listening: ListeningStore
+    @AppStorage(Theme.key) private var theme = Theme.system
     @AppStorage(Player.evenVolumeKey) private var evenVolume = true
     @AppStorage(LyricsView.key) private var lyricsOn = true
     @AppStorage(Player.smartRewindKey) private var smartRewind = true
@@ -64,6 +65,16 @@ struct SettingsView: View {
             Form {
                 Section {
                     LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+                }
+                Section {
+                    Picker("Theme", selection: $theme) {
+                        ForEach(Theme.allCases) { Text($0.name).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                } header: {
+                    Text("Theme")
+                } footer: {
+                    Text("System follows your iPhone's own light or dark setting.")
                 }
                 Section {
                     Toggle("Download missing artwork", isOn: $autoArtwork)
