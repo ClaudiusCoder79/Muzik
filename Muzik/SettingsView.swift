@@ -66,6 +66,7 @@ struct SettingsView: View {
                 Section {
                     LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
                 }
+                RenewalSection()
                 Section {
                     Picker("Theme", selection: $theme) {
                         ForEach(Theme.allCases) { Text($0.name).tag($0) }

@@ -47,6 +47,7 @@ struct MuzikApp: App {
                 .environmentObject(listening)
                 .tint(Color.brand)
                 .background(ThemeSetter(theme: theme))
+                .modifier(RenewalReminder())
                 .onChange(of: library.tracks) { _, tracks in player.refresh(from: tracks) }
                 // Siri needs to know the names of your stations and playlists.
                 .onChange(of: stations.stations.map(\.name)) { MuzikShortcuts.updateAppShortcutParameters() }
