@@ -27,6 +27,7 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
     var gain: Double? = nil
     /// When it came into Muzik.
     var added: Double? = nil
+    var genre: String? = nil
 
     var url: URL {
         guard let streamURL else { return Folders.documents.appendingPathComponent(id) }
@@ -58,6 +59,7 @@ struct TrackEdit: Codable, Equatable, Sendable {
     var trackNumber: Int?
     var discNumber: Int?
     var artwork: String?
+    var genre: String?
 
     func applied(to track: Track) -> Track {
         var track = track
@@ -68,6 +70,7 @@ struct TrackEdit: Codable, Equatable, Sendable {
         if let trackNumber { track.trackNumber = trackNumber }
         if let discNumber { track.discNumber = discNumber }
         if let artwork { track.artwork = artwork }
+        if let genre { track.genre = genre }
         return track
     }
 }
@@ -110,6 +113,8 @@ enum Folders {
     static let index = support.appendingPathComponent("library.json")
     static let edits = support.appendingPathComponent("edits.json")
     static let playlists = support.appendingPathComponent("playlists.json")
+    /// Smart playlists.
+    static let rules = support.appendingPathComponent("rules.json")
 
     static let listening = support.appendingPathComponent("listening.json")
     static let stations = support.appendingPathComponent("stations.json")

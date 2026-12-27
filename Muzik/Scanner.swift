@@ -75,6 +75,12 @@ enum LibraryScanner {
             track.discNumber = await number(all, .id3MetadataPartOfASet, .iTunesMetadataDiscNumber)
             genre = await text(all, .id3MetadataContentType)
             if genre.isEmpty { genre = await text(all, .iTunesMetadataUserGenre) }
+            // iTunes can also store one of the old numbered genres, counting from 1.
+            if genre.isEmpty,
+               let item = AVMetadataItem.metadataItems(from: all, filteredByIdentifier: .iTunesMetadataPredefinedGenre).first,
+               let data = try? await item.load(.dataValue), let last = data.last, last > 0 {
+                genre = String(Int(last) - 1)
+            }
 
             track.gain = await replayGain(all)
 
@@ -83,6 +89,8 @@ enum LibraryScanner {
             }
         }
 
+        genre = genreName(genre)
+        track.genre = genre.isEmpty ? nil : genre
         track.isBook = isBook(path: file.id, genre: genre)
         if let picture { track.artwork = saveArtwork(picture) }
         if track.artwork == nil { track.artwork = folderArtwork(track.folder) }

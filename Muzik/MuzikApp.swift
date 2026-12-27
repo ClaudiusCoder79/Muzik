@@ -9,6 +9,7 @@ final class Services {
     let library = Library()
     let player = Player()
     let playlists = PlaylistStore()
+    let rules = RuleStore()
     let podcasts = PodcastStore()
     let stations = StationStore()
     let downloads = EpisodeDownloads()
@@ -25,6 +26,7 @@ struct MuzikApp: App {
     @StateObject private var library = Services.shared.library
     @StateObject private var player = Services.shared.player
     @StateObject private var playlists = Services.shared.playlists
+    @StateObject private var rules = Services.shared.rules
     @StateObject private var podcasts = Services.shared.podcasts
     @StateObject private var stations = Services.shared.stations
     @StateObject private var downloads = Services.shared.downloads
@@ -37,6 +39,7 @@ struct MuzikApp: App {
                 .environmentObject(library)
                 .environmentObject(player)
                 .environmentObject(playlists)
+                .environmentObject(rules)
                 .environmentObject(podcasts)
                 .environmentObject(downloads)
                 .environmentObject(stations)

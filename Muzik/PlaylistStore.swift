@@ -51,6 +51,17 @@ final class PlaylistStore: ObservableObject {
         sortAndSave()
     }
 
+    /// Uses the copy that was kept in place of deleted duplicates, once in each playlist.
+    func replaceTracks(_ kept: [String: String]) {
+        guard !kept.isEmpty else { return }
+        for position in playlists.indices {
+            var seen = Set<String>()
+            playlists[position].trackIDs = playlists[position].trackIDs.map { kept[$0] ?? $0 }
+                .filter { seen.insert($0).inserted }
+        }
+        sortAndSave()
+    }
+
     func removeTracks(_ ids: Set<String>) {
         for position in playlists.indices {
             playlists[position].trackIDs.removeAll { ids.contains($0) }

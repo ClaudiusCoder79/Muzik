@@ -74,6 +74,7 @@ struct PlayerView: View {
     @State private var showBookmarks = false
     @State private var showLyrics = false
     @AppStorage(LyricsView.key) private var lyricsOn = true
+    @AppStorage(Player.skipSilenceKey) private var skipSilence = false
     @EnvironmentObject private var listening: ListeningStore
 
     var body: some View {
@@ -276,6 +277,7 @@ struct PlayerView: View {
 
     private var speedMenu: some View {
         Menu {
+            Toggle("Skip silences", isOn: $skipSilence)
             ForEach([0.75, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0], id: \.self) { value in
                 Button { player.setSpeed(value) } label: {
                     if value == player.speed {
@@ -288,7 +290,8 @@ struct PlayerView: View {
         } label: {
             Text(speedText(player.speed)).font(.headline).frame(minWidth: 52, minHeight: 44)
         }
-        .foregroundStyle(player.speed == 1 ? Color.secondary : Color.brand)
+        .onChange(of: skipSilence) { player.skipSilenceChanged() }
+        .foregroundStyle(player.speed == 1 && !skipSilence ? Color.secondary : Color.brand)
         .accessibilityLabel("Speed")
     }
 
@@ -335,8 +338,8 @@ struct PlayerView: View {
 struct TimeBar: View {
     @ObservedObject var clock: PlaybackClock
     let seek: (Double) -> Void
-    /// Goes back to nil by itself, even if iOS cancels the drag, so the bar can't get stuck.
-    @GestureState private var dragTime: Double?
+    /// Where the finger is, while there is one on the bar.
+    @State private var dragTime: Double?
 
     private var isKnown: Bool { clock.duration > 0 }
 
@@ -358,12 +361,14 @@ struct TimeBar: View {
                         .opacity(isKnown ? 1 : 0)
                 }
                 .frame(maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .highPriorityGesture(
-                    DragGesture(minimumDistance: 0)
-                        .updating($dragTime) { drag, time, _ in time = place(drag.location.x, width, length) }
-                        .onEnded { drag in seek(place(drag.location.x, width, length)) }
-                )
+                .overlay {
+                    TouchStrip(isEnabled: isKnown) { x in
+                        dragTime = place(x, width, length)
+                    } onEnd: { x in
+                        dragTime = nil
+                        seek(place(x, width, length))
+                    }
+                }
             }
             .frame(height: 44)
             .disabled(!isKnown)
@@ -385,6 +390,73 @@ struct TimeBar: View {
 
     private func place(_ x: CGFloat, _ width: CGFloat, _ length: Double) -> Double {
         Double(min(max(0, x / width), 1)) * length
+    }
+}
+
+/// Follows a finger on the position bar. The player slides away when you drag it down, and that
+/// used to steal the drag from the bar. An iOS control can say no to that, as Apple's own sliders do.
+private struct TouchStrip: UIViewRepresentable {
+    let isEnabled: Bool
+    let onMove: (CGFloat) -> Void
+    let onEnd: (CGFloat) -> Void
+
+    func makeUIView(context: Context) -> Strip {
+        let strip = Strip()
+        strip.backgroundColor = .clear
+        strip.isExclusiveTouch = true
+        // The bar around it already speaks to VoiceOver.
+        strip.isAccessibilityElement = false
+        return strip
+    }
+
+    func updateUIView(_ strip: Strip, context: Context) {
+        strip.isEnabled = isEnabled
+        strip.onMove = onMove
+        strip.onEnd = onEnd
+    }
+
+    final class Strip: UIControl {
+        var onMove: ((CGFloat) -> Void)?
+        var onEnd: ((CGFloat) -> Void)?
+        private var lastX: CGFloat?
+
+        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            follow(touch)
+            return true
+        }
+
+        override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            follow(touch)
+            return true
+        }
+
+        override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+            super.endTracking(touch, with: event)
+            if let touch { follow(touch) }
+            finish()
+        }
+
+        /// iOS took the touch away. Go to where the finger was, rather than jumping back.
+        override func cancelTracking(with event: UIEvent?) {
+            super.cancelTracking(with: event)
+            finish()
+        }
+
+        override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            !(gesture is UIPanGestureRecognizer)
+        }
+
+        private func follow(_ touch: UITouch) {
+            let x = touch.location(in: self).x
+            lastX = x
+            onMove?(x)
+        }
+
+        private func finish() {
+            guard let x = lastX else { return }
+            lastX = nil
+            onEnd?(x)
+        }
     }
 }
 
@@ -430,6 +502,8 @@ struct UpNextView: View {
                             .swipeActions {
                                 if player.isPodcast, position > 0 {
                                     Button("Remove", role: .destructive) { player.removeFromUpNext([track.id]) }
+                                } else if player.canQueueSongs, position != player.index {
+                                    Button("Remove", role: .destructive) { player.removeFromQueue(at: position) }
                                 }
                             }
                         }

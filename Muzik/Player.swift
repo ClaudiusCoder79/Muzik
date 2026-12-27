@@ -81,6 +81,22 @@ final class Player: ObservableObject {
     private var hasCounted = false
     /// 1 is full volume. Goes down at the end of the sleep timer.
     private var fade = 1.0
+    /// With crossfade on, the next song waits in a player of its own.
+    private var preparedPlayer: AVQueuePlayer?
+    /// The song that's fading out, and how loud it was.
+    private var fadingPlayer: AVPlayer?
+    private var fadingLevel = 1.0
+    private var blendTask: Task<Void, Never>?
+    /// 0 to 1 while a new song fades in.
+    private var blend = 1.0
+    /// The pauses found so far in this file, and which part of it has been measured.
+    private var silences: [Silence] = []
+    private var measured: ClosedRange<Double>?
+    private var silenceTask: Task<Void, Never>?
+    private var canMeasure = true
+    private var pauseWatcher: (player: AVPlayer, token: Any)?
+    /// True while hurrying through a pause.
+    private var isHurrying = false
     private let shake = ShakeWatcher()
     private var pendingSeek: Double?
     /// True from the moment you move the slider until the player has got there.
@@ -498,6 +514,8 @@ final class Player: ObservableObject {
     /// Stops the main player's current item. A stream's player is swapped for a new one,
     /// so a dead connection is never closed on the thread that draws the screen.
     private func leaveCurrentItem() {
+        endBlend()
+        forgetSilences()
         forgetSeek()
         itemWatcher = nil
         if loadedFromWeb, player.currentItem != nil {
@@ -662,6 +680,43 @@ final class Player: ObservableObject {
         if let data = try? JSONEncoder().encode(episodes) { settings.set(data, forKey: "episodes") }
     }
 
+    // MARK: Lining up songs
+
+    /// Songs can be lined up while music is in the player. Books, episodes and the radio have their own order.
+    var canQueueSongs: Bool { current != nil && !isSpoken && !isRadio }
+
+    /// Puts songs straight after the one playing. The rest of the album or playlist follows them.
+    func playNext(_ tracks: [Track]) {
+        guard canQueueSongs, let current else { return }
+        dropPrepared()
+        queue.insert(contentsOf: tracks, at: index + 1)
+        let place = isShuffled ? (unshuffledQueue.firstIndex { $0.id == current.id } ?? unshuffledQueue.count - 1) : index
+        unshuffledQueue.insert(contentsOf: tracks, at: min(place + 1, unshuffledQueue.count))
+        saveSession()
+    }
+
+    func playLast(_ tracks: [Track]) {
+        guard canQueueSongs else { return }
+        dropPrepared()
+        queue += tracks
+        unshuffledQueue += tracks
+        saveSession()
+    }
+
+    /// Takes a song out of what's playing. It stays in the library.
+    func removeFromQueue(at position: Int) {
+        guard canQueueSongs, queue.indices.contains(position), position != index else { return }
+        dropPrepared()
+        let track = queue.remove(at: position)
+        if !isShuffled {
+            unshuffledQueue = queue
+        } else if let place = unshuffledQueue.lastIndex(where: { $0.id == track.id }) {
+            unshuffledQueue.remove(at: place)
+        }
+        if position < index { index -= 1 }
+        saveSession()
+    }
+
     /// The radio doesn't use the main player at all.
     private func loadRadio(_ station: Track, autoplay: Bool) {
         if sleep == .endOfChapter { setSleep(.off) }
@@ -752,6 +807,7 @@ final class Player: ObservableObject {
     /// Makes this the only thing in the player.
     private func put(_ item: AVPlayerItem?) {
         preparedItem = nil
+        preparedPlayer = nil
         preparedTrackID = nil
         loadedItem = item
         player.removeAllItems()
@@ -766,11 +822,17 @@ final class Player: ObservableObject {
 
     private func prepareNext(_ now: Double) {
         guard preparedItem == nil, !isPodcast, !loadedFromWeb, sleep != .endOfChapter,
-              isBook || repeatMode != .one, clock.duration > 0, clock.duration - now < 15,
+              isBook || repeatMode != .one, clock.duration > 0, clock.duration - now < 15 + crossfade,
               let loadedItem, let following = followingIndex else { return }
         let track = queue[following]
         guard track.streamURL == nil, FileManager.default.fileExists(atPath: track.url.path) else { return }
         let item = makeItem(track.url)
+        if canBlend(into: following) {
+            preparedPlayer = AVQueuePlayer(playerItem: item)
+            preparedItem = item
+            preparedTrackID = track.id
+            return
+        }
         guard player.canInsert(item, after: loadedItem) else { return }
         player.insert(item, after: loadedItem)
         preparedItem = item
@@ -779,7 +841,8 @@ final class Player: ObservableObject {
 
     /// Call when what comes next has changed.
     private func dropPrepared() {
-        if let preparedItem { player.remove(preparedItem) }
+        if let preparedItem, preparedPlayer == nil { player.remove(preparedItem) }
+        preparedPlayer = nil
         preparedItem = nil
         preparedTrackID = nil
     }
@@ -788,8 +851,16 @@ final class Player: ObservableObject {
     private func adoptPrepared() -> Bool {
         guard let item = preparedItem, player.items().contains(item),
               let following = followingIndex, queue[following].id == preparedTrackID else { return false }
+        moveOn(to: following, item)
+        return true
+    }
+
+    /// Makes a song that's already in the player the current one.
+    private func moveOn(to following: Int, _ item: AVPlayerItem) {
         preparedItem = nil
+        preparedPlayer = nil
         preparedTrackID = nil
+        forgetSilences()
         index = following
         loadedItem = item
         forgetSeek()
@@ -806,7 +877,172 @@ final class Player: ObservableObject {
         updateLockScreen()
         saveSession()
         findChapters(queue[following].url)
+    }
+
+    // MARK: Crossfade
+    // The next song starts in a second player while this one fades out in its own.
+
+    nonisolated static let crossfadeKey = "crossfadeSeconds"
+
+    private var crossfade: Double { Double(max(0, min(12, settings.integer(forKey: Self.crossfadeKey)))) }
+
+    /// Not for books, very short songs, or an album playing in order, where songs may be meant to run on.
+    private func canBlend(into following: Int) -> Bool {
+        guard crossfade > 0, !isSpoken, let current else { return false }
+        let next = queue[following]
+        guard min(clock.duration, next.duration) >= crossfade * 3 else { return false }
+        let isSameAlbum = !next.album.isEmpty && next.album == current.album && next.folder == current.folder
+        let isNextOnAlbum = isSameAlbum && next.trackNumber == current.trackNumber + 1
+        return !isNextOnAlbum
+    }
+
+    /// Starts the mix when the time has come. True if it did.
+    private func blendIfDue(_ now: Double) -> Bool {
+        let left = clock.duration - now
+        guard let next = preparedPlayer, let item = preparedItem, item.status == .readyToPlay,
+              left > 0.5, left <= max(1, crossfade), sleep != .endOfChapter,
+              let following = followingIndex, queue[following].id == preparedTrackID else { return false }
+        endBlend()
+        let old = player
+        if let timeObserver { old.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+        playerWatcher = nil
+        itemWatcher = nil
+        fadingLevel = Double(old.volume) / max(fade, 0.02)
+        fadingPlayer = old
+        blend = 0
+        next.volume = 0
+        player = next
+        watchPlayer()
+        moveOn(to: following, item)
+        startAudio()
+        guard isPlaying else {
+            endBlend()
+            return true
+        }
+        let began = Date()
+        blendTask = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.mix(Date().timeIntervalSince(began) / left)
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+        }
         return true
+    }
+
+    /// How far the mix has got, from 0 to 1. Together the two songs stay about equally loud.
+    private func mix(_ part: Double) {
+        guard fadingPlayer != nil, part < 1 else {
+            endBlend()
+            return
+        }
+        let angle = max(0, part) * Double.pi / 2
+        blend = sin(angle)
+        fadingPlayer?.volume = Float(fadingLevel * fade * cos(angle))
+        applyVolume()
+    }
+
+    private func endBlend() {
+        blendTask?.cancel()
+        blendTask = nil
+        guard let old = fadingPlayer else { return }
+        fadingPlayer = nil
+        old.pause()
+        let box = OldPlayer(old)
+        DispatchQueue.global(qos: .utility).async { box.close() }
+        blend = 1
+        applyVolume()
+    }
+
+    // MARK: Skipping silences
+    // Pauses are found a few minutes ahead, then played three times as fast. Nothing can be
+    // heard in them, so it sounds like a jump. It needs the whole file, so streams are left alone.
+
+    nonisolated static let skipSilenceKey = "skipSilence"
+    /// How much of each pause is kept at normal speed, so words aren't clipped.
+    private static let keepBefore = 0.2
+    private static let keepAfter = 0.3
+
+    private var skipsSilence: Bool {
+        settings.bool(forKey: Self.skipSilenceKey) && isSpoken && !loadedFromWeb && !isRadio
+    }
+
+    /// Call when the setting has been changed.
+    func skipSilenceChanged() {
+        forgetSilences()
+        if isPlaying, isSpoken, pendingSeek == nil { player.rate = Float(speed) }
+    }
+
+    private func forgetSilences() {
+        silenceTask?.cancel()
+        silenceTask = nil
+        silences = []
+        measured = nil
+        canMeasure = true
+        isHurrying = false
+        dropPauseWatcher()
+    }
+
+    private func dropPauseWatcher() {
+        if let pauseWatcher { pauseWatcher.player.removeTimeObserver(pauseWatcher.token) }
+        pauseWatcher = nil
+    }
+
+    private func hurryThroughSilence(_ now: Double) {
+        guard skipsSilence, isPlaying, pendingSeek == nil, !isSeeking else { return }
+        let isPause = silences.contains { now >= $0.start + Self.keepBefore && now < $0.end - Self.keepAfter }
+        guard isPause != isHurrying else { return }
+        isHurrying = isPause
+        player.rate = Float(isPause ? min(speed * 3, 5) : speed)
+    }
+
+    /// Measures the next few minutes, if that hasn't been done.
+    private func measureAhead(_ now: Double) {
+        guard skipsSilence, canMeasure, silenceTask == nil, let item = loadedItem, clock.duration > 0 else { return }
+        var start = now
+        if let measured, measured.contains(now) {
+            guard measured.upperBound - now < 60, measured.upperBound < clock.duration - 1 else { return }
+            // Overlap a little, so a pause on the border is seen whole.
+            start = max(now, measured.upperBound - 3)
+        } else {
+            silences = []
+            measured = nil
+        }
+        let end = min(start + SilenceFinder.window, clock.duration)
+        guard end - start > 1 else { return }
+        let asset = item.asset
+        silenceTask = Task { [weak self] in
+            let work = Task.detached(priority: .utility) {
+                await SilenceFinder.find(in: asset, from: start, length: end - start)
+            }
+            let found = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            guard !Task.isCancelled, let self else { return }
+            self.silenceTask = nil
+            guard let found else {
+                // This file can't be measured. Play it as usual.
+                self.canMeasure = false
+                return
+            }
+            self.silences = SilenceFinder.merge(self.silences, found)
+            self.measured = min(self.measured?.lowerBound ?? start, start)...end
+            self.watchPauses()
+        }
+    }
+
+    /// Asks the player to say exactly when each pause starts and ends.
+    private func watchPauses() {
+        dropPauseWatcher()
+        let times = silences.flatMap { [$0.start + Self.keepBefore, $0.end - Self.keepAfter] }
+            .map { NSValue(time: CMTime(seconds: $0 + 0.01, preferredTimescale: 1000)) }
+        guard !times.isEmpty else { return }
+        let token = player.addBoundaryTimeObserver(forTimes: times, queue: .main) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let now = self.player.currentTime().seconds
+                if now.isFinite { self.hurryThroughSilence(now) }
+            }
+        }
+        pauseWatcher = (player, token)
     }
 
     // MARK: Volume
@@ -816,7 +1052,7 @@ final class Player: ObservableObject {
     /// Turns loud albums down to match quiet ones, and fades out at the end of the sleep timer.
     func applyVolume() {
         radioPlayer?.volume = Float(fade)
-        var level = fade
+        var level = fade * blend
         if settings.object(forKey: Self.evenVolumeKey) as? Bool ?? true, let gain = current?.gain {
             level *= pow(10, min(0, max(-24, gain)) / 20)
         }
@@ -913,6 +1149,8 @@ final class Player: ObservableObject {
 
     func pause() {
         player.pause()
+        endBlend()
+        isHurrying = false
         isPlaying = false
         if isRadio {
             // Let go of the stream, so it stops using data.
@@ -938,6 +1176,7 @@ final class Player: ObservableObject {
             errorMessage = "The iPhone's sound is in use by another app. Try again in a moment."
             return
         }
+        isHurrying = false
         player.defaultRate = Float(isSpoken ? speed : 1)
         player.rate = player.defaultRate
     }
@@ -948,6 +1187,8 @@ final class Player: ObservableObject {
         let end = clock.duration > 0 ? max(0, clock.duration - 0.5) : Double.greatestFiniteMagnitude
         let target = min(max(0, time), end)
         clock.time = target
+        // A jump in a stream can take a while. Give it the full time before calling the connection dead.
+        streamSecondsStuck = 0
         sleepStopTime = nil
         if pendingSeek != nil {
             pendingSeek = target
@@ -958,7 +1199,7 @@ final class Player: ObservableObject {
         updateLockScreen()
     }
 
-    private func moveTo(_ time: Double) {
+    private func moveTo(_ time: Double, isSecondTry: Bool = false) {
         seekNumber += 1
         let number = seekNumber
         isSeeking = true
@@ -966,13 +1207,20 @@ final class Player: ObservableObject {
         let slack = loadedFromWeb ? CMTime(seconds: 1, preferredTimescale: 1000) : CMTime.zero
         player.seek(to: CMTime(seconds: time, preferredTimescale: 1000),
                     toleranceBefore: slack, toleranceAfter: slack) { [weak self] finished in
-            Task { @MainActor [weak self] in self?.seekEnded(number, target: time, finished: finished) }
+            Task { @MainActor [weak self] in
+                self?.seekEnded(number, target: time, finished: finished, isSecondTry: isSecondTry)
+            }
         }
     }
 
-    private func seekEnded(_ number: Int, target: Double, finished: Bool) {
+    private func seekEnded(_ number: Int, target: Double, finished: Bool, isSecondTry: Bool) {
         // A newer move has replaced this one.
         guard number == seekNumber else { return }
+        // The player sometimes gives up on a move by itself. Ask once more before going back.
+        if !finished, !isSecondTry {
+            moveTo(target, isSecondTry: true)
+            return
+        }
         isSeeking = false
         let now = player.currentTime().seconds
         guard now.isFinite else { return }
@@ -1068,6 +1316,7 @@ final class Player: ObservableObject {
     func setSpeed(_ value: Double) {
         speed = value
         settings.set(value, forKey: "speed")
+        isHurrying = false
         if isPlaying, isSpoken, pendingSeek == nil { player.rate = Float(value) }
         updateLockScreen()
     }
@@ -1189,9 +1438,14 @@ final class Player: ObservableObject {
         updateFade(now)
         countListening()
         prepareNext(now)
+        if blendIfDue(now) { return }
+        measureAhead(now)
+        hurryThroughSilence(now)
         if Date().timeIntervalSince(lastSave) > 5 {
             saveState()
             markListened()
+            // Skipping makes the Lock Screen's own clock run behind.
+            if skipsSilence { updateLockScreen() }
         }
     }
 

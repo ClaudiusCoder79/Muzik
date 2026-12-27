@@ -7,6 +7,7 @@ struct RootView: View {
     @EnvironmentObject private var podcasts: PodcastStore
     @EnvironmentObject private var downloads: EpisodeDownloads
     @EnvironmentObject private var playlists: PlaylistStore
+    @EnvironmentObject private var rules: RuleStore
     @Environment(\.horizontalSizeClass) private var width
     @State private var showPlayer = false
     @State private var place: Place? = .music
@@ -18,7 +19,7 @@ struct RootView: View {
 
     /// What the iPad's sidebar can show.
     enum Place: Hashable {
-        case music, books, podcasts, radio, smart(SmartList), playlist(UUID)
+        case music, books, podcasts, radio, smart(SmartList), rules(UUID), playlist(UUID)
     }
 
     var body: some View {
@@ -136,6 +137,9 @@ struct RootView: View {
                     ForEach(SmartList.allCases) { list in
                         Label(list.name, systemImage: list.icon).tag(Place.smart(list))
                     }
+                    ForEach(rules.lists) { list in
+                        Label(list.name, systemImage: "wand.and.stars").tag(Place.rules(list.id))
+                    }
                 }
                 if !playlists.playlists.isEmpty {
                     Section("Playlists") {
@@ -153,6 +157,9 @@ struct RootView: View {
             // The open playlist was deleted.
             if case .playlist(let id) = place, !ids.contains(id) { place = .music }
         }
+        .onChange(of: rules.lists.map(\.id)) { _, ids in
+            if case .rules(let id) = place, !ids.contains(id) { place = .music }
+        }
     }
 
     @ViewBuilder
@@ -163,6 +170,7 @@ struct RootView: View {
         case .podcasts: PodcastsTab(openPlayer: openPlayer)
         case .radio: RadioTab(openPlayer: openPlayer)
         case .smart(let list): withBar(SmartListView(list: list).id(list))
+        case .rules(let id): withBar(RuleListView(id: id).id(id))
         case .playlist(let id): withBar(PlaylistView(id: id).id(id))
         }
     }
@@ -201,6 +209,9 @@ struct LibraryTab: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var playlists: PlaylistStore
+    @EnvironmentObject private var rules: RuleStore
+    @State private var isMakingRules = false
+    @State private var showDuplicates = false
     @State private var search = ""
     @State private var show = MusicSection.albums
     @State private var isNamingPlaylist = false
@@ -227,6 +238,7 @@ struct LibraryTab: View {
                 .navigationDestination(for: MediaGroup.self) { CollectionView(start: $0) }
                 .navigationDestination(for: UUID.self) { PlaylistView(id: $0) }
                 .navigationDestination(for: SmartList.self) { SmartListView(list: $0) }
+                .navigationDestination(for: RuleListID.self) { RuleListView(id: $0.id) }
                 .searchable(text: $search)
                 .refreshable { await library.scan() }
                 .toolbar { tools }
@@ -236,6 +248,8 @@ struct LibraryTab: View {
                     Text("This removes the files from this device. It can't be undone.")
                 }
                 .sheet(isPresented: $showSettings) { SettingsView() }
+                .sheet(isPresented: $isMakingRules) { RuleEditor(start: RuleList()) }
+                .sheet(isPresented: $showDuplicates) { DuplicatesView() }
                 .alert("New playlist", isPresented: $isNamingPlaylist) {
                     TextField("Name", text: $newName)
                     Button("Create") { playlists.create(newName) }
@@ -293,6 +307,7 @@ struct LibraryTab: View {
                             NavigationLink(value: item) { cell(item) }
                                 .buttonStyle(.plain)
                                 .contextMenu {
+                                    if !item.isBook { QueueButtons(tracks: item.tracks) }
                                     Button(role: .destructive) { ask([item]) } label: {
                                         Label("Delete", systemImage: "trash")
                                     }
@@ -357,6 +372,11 @@ struct LibraryTab: View {
             }
             Button { library.findMissingArtwork(again: true) } label: {
                 Label("Look for artwork now", systemImage: "photo.badge.arrow.down")
+            }
+            if !isBooks {
+                Button { showDuplicates = true } label: {
+                    Label("Find duplicates", systemImage: "square.on.square")
+                }
             }
             Button { showSettings = true } label: { Label("Settings and backup", systemImage: "gearshape") }
         } label: {
@@ -478,6 +498,9 @@ struct LibraryTab: View {
                 } label: {
                     Label("New playlist", systemImage: "plus")
                 }
+                Button { isMakingRules = true } label: {
+                    Label("New smart playlist", systemImage: "wand.and.stars")
+                }
             }
             .listRowSeparator(.hidden)
             if search.isEmpty {
@@ -492,6 +515,19 @@ struct LibraryTab: View {
                                             in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             Text(list.name)
                         }
+                    }
+                }
+            }
+            ForEach(rules.lists.filter { search.isEmpty || $0.name.localizedStandardContains(search) }) { list in
+                NavigationLink(value: RuleListID(id: list.id)) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.title3)
+                            .foregroundStyle(Color.brand)
+                            .frame(width: 52, height: 52)
+                            .background(Color(.secondarySystemBackground),
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        Text(list.name).lineLimit(1)
                     }
                 }
             }
@@ -728,6 +764,7 @@ struct CollectionView: View {
     private var moreMenu: some View {
         Menu {
             if !collection.isBook {
+                QueueButtons(tracks: collection.tracks)
                 Button { isAdding = true } label: {
                     Label("Add to playlist", systemImage: "text.badge.plus")
                 }

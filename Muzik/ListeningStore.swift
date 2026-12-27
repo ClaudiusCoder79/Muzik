@@ -1,6 +1,6 @@
 import Foundation
 
-struct PlayCount: Codable, Sendable {
+struct PlayCount: Codable, Equatable, Sendable {
     var times = 0
     var last = 0.0
 }
@@ -76,6 +76,21 @@ final class ListeningStore: ObservableObject {
         saved.favourites = saved.favourites.map { moved[$0] ?? $0 }
         for (old, new) in moved {
             if let count = saved.plays.removeValue(forKey: old) { saved.plays[new] = count }
+        }
+        save()
+    }
+
+    /// Moves favourites and play counts from deleted duplicates to the copy that was kept.
+    func replaceTracks(_ kept: [String: String]) {
+        guard !kept.isEmpty else { return }
+        var seen = Set<String>()
+        saved.favourites = saved.favourites.map { kept[$0] ?? $0 }.filter { seen.insert($0).inserted }
+        for (old, new) in kept {
+            guard let count = saved.plays.removeValue(forKey: old) else { continue }
+            var total = saved.plays[new] ?? PlayCount()
+            total.times += count.times
+            total.last = max(total.last, count.last)
+            saved.plays[new] = total
         }
         save()
     }

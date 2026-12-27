@@ -16,6 +16,8 @@ struct Backup: Codable {
     var stations: [Station]?
     /// Missing in backups made before version 2.0.
     var listening: ListeningStore.Saved?
+    /// Missing in backups made before version 2.3.
+    var rules: [RuleList]?
 }
 
 struct BackupFile: FileDocument {
@@ -38,12 +40,15 @@ struct SettingsView: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var playlists: PlaylistStore
+    @EnvironmentObject private var rules: RuleStore
     @EnvironmentObject private var podcasts: PodcastStore
     @EnvironmentObject private var stations: StationStore
     @EnvironmentObject private var listening: ListeningStore
     @AppStorage(Player.evenVolumeKey) private var evenVolume = true
     @AppStorage(LyricsView.key) private var lyricsOn = true
     @AppStorage(Player.smartRewindKey) private var smartRewind = true
+    @AppStorage(Player.crossfadeKey) private var crossfade = 0
+    @AppStorage(Player.skipSilenceKey) private var skipSilence = false
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Library.autoArtworkKey) private var autoArtwork = true
     @AppStorage("autoDeleteEpisodes") private var autoDelete = true
@@ -64,12 +69,23 @@ struct SettingsView: View {
                     Toggle("Download missing artwork", isOn: $autoArtwork)
                     Toggle("Even volume", isOn: $evenVolume)
                         .onChange(of: evenVolume) { player.applyVolume() }
+                    Picker("Crossfade", selection: $crossfade) {
+                        Text("Off").tag(0)
+                        ForEach([2, 4, 6, 8, 10, 12], id: \.self) { Text("\($0) seconds").tag($0) }
+                    }
                     Toggle("Smart rewind in audiobooks", isOn: $smartRewind)
                 } header: {
                     Text("Music and audiobooks")
                 } footer: {
                     Text("Even volume turns loud songs down to match quiet ones. It only works on files with ReplayGain tags. "
+                        + "Crossfade mixes the end of one song into the next. An album played in order still runs straight on. "
                         + "Smart rewind goes back 10 to 30 seconds when you return to a book after a break.")
+                }
+                Section {
+                    Toggle("Skip silences", isOn: $skipSilence)
+                        .onChange(of: skipSilence) { player.skipSilenceChanged() }
+                } footer: {
+                    Text("Hurries through the pauses in audiobooks and podcasts. Episodes must be downloaded first. It's also in the player's speed menu.")
                 }
                 Section {
                     Toggle("Lyrics", isOn: $lyricsOn)
@@ -142,7 +158,7 @@ struct SettingsView: View {
         }
         let backup = Backup(playlists: playlists.playlists, edits: edits, artwork: artwork, podcasts: shows,
                             episodes: player.episodes, bookProgress: player.progress, upNext: player.upNext,
-                            stations: stations.stations, listening: listening.saved)
+                            stations: stations.stations, listening: listening.saved, rules: rules.lists)
         guard let data = try? JSONEncoder().encode(backup) else {
             message = "The backup couldn't be made."
             return
@@ -166,6 +182,7 @@ struct SettingsView: View {
         podcasts.restore(backup.podcasts)
         if let saved = backup.stations { stations.restore(saved) }
         if let saved = backup.listening { listening.restore(saved) }
+        if let saved = backup.rules { rules.restore(saved) }
         message = "Backup restored."
     }
 }

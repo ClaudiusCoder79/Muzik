@@ -42,6 +42,7 @@ struct PlaylistView: View {
                     TrackRow(track: song, number: nil, isCurrent: player.current?.id == song.id)
                 }
                 .buttonStyle(.plain)
+                .contextMenu { QueueButtons(tracks: [song]) }
             }
             .onDelete { offsets in
                 let removed = Set(offsets.map { songs[$0].id })
@@ -193,6 +194,20 @@ struct AddToPlaylistView: View {
     }
 }
 
+/// "Play next" and "Play last". They only show while music is playing or paused:
+/// with nothing in the player, a tap on the song plays it.
+struct QueueButtons: View {
+    let tracks: [Track]
+    @EnvironmentObject private var player: Player
+
+    var body: some View {
+        if player.canQueueSongs, !tracks.isEmpty {
+            Button { player.playNext(tracks) } label: { Label("Play next", systemImage: "text.insert") }
+            Button { player.playLast(tracks) } label: { Label("Play last", systemImage: "text.append") }
+        }
+    }
+}
+
 /// The menu that opens when you press and hold a song.
 struct TrackMenu: ViewModifier {
     let track: Track
@@ -208,6 +223,7 @@ struct TrackMenu: ViewModifier {
         content
             .contextMenu {
                 if !track.isBook {
+                    QueueButtons(tracks: [track])
                     Button { listening.toggleFavourite(track.id) } label: {
                         Label(listening.isFavourite(track.id) ? "Remove from Favourites" : "Add to Favourites",
                               systemImage: listening.isFavourite(track.id) ? "heart.slash" : "heart")

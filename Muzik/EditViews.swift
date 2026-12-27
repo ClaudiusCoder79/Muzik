@@ -15,6 +15,7 @@ struct TrackEditor: View {
     @State private var albumArtist = ""
     @State private var trackNumber = ""
     @State private var discNumber = ""
+    @State private var genre = ""
 
     var body: some View {
         NavigationStack {
@@ -24,6 +25,7 @@ struct TrackEditor: View {
                     field("Artist", $artist)
                     field("Album", $album)
                     field("Album artist", $albumArtist)
+                    if !track.isBook { field("Genre", $genre) }
                     field("Track", $trackNumber).keyboardType(.numberPad)
                     field("Disc", $discNumber).keyboardType(.numberPad)
                 } footer: {
@@ -63,6 +65,7 @@ struct TrackEditor: View {
         albumArtist = track.albumArtist
         trackNumber = track.trackNumber > 0 ? String(track.trackNumber) : ""
         discNumber = track.discNumber > 0 ? String(track.discNumber) : ""
+        genre = track.genre ?? ""
     }
 
     private func save() {
@@ -86,6 +89,7 @@ struct TrackEditor: View {
             edit.albumArtist = changed(albumArtist, file.albumArtist)
             edit.trackNumber = changed(trackNumber, file.trackNumber)
             edit.discNumber = changed(discNumber, file.discNumber)
+            if !track.isBook { edit.genre = changed(genre, file.genre ?? "") }
         }
         dismiss()
     }
@@ -99,6 +103,13 @@ struct GroupEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
     @State private var artist = ""
+    @State private var genre = ""
+
+    /// The genre all the songs share, or nothing if they differ.
+    private var sharedGenre: String {
+        let all = Set(group.tracks.map { $0.genre ?? "" })
+        return all.count == 1 ? (all.first ?? "") : ""
+    }
 
     var body: some View {
         NavigationStack {
@@ -106,6 +117,7 @@ struct GroupEditor: View {
                 Section {
                     TextField("Title", text: $title)
                     TextField(group.isBook ? "Author" : "Album artist", text: $artist)
+                    if !group.isBook { TextField("Genre", text: $genre) }
                 } footer: {
                     Text("This changes all \(group.tracks.count) file(s) in Muzik. The files themselves aren't changed.")
                 }
@@ -122,11 +134,14 @@ struct GroupEditor: View {
             .onAppear {
                 title = group.title
                 artist = group.artist
+                genre = sharedGenre
             }
         }
     }
 
     private func save() {
+        let newGenre = genre.trimmingCharacters(in: .whitespacesAndNewlines)
+        let genreChanged = !group.isBook && newGenre != sharedGenre
         let newTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let newArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         // If every song has the same artist, change that too.
@@ -136,6 +151,7 @@ struct GroupEditor: View {
         let isMixed = Set(group.tracks.map(\.albumArtist)).count > 1
         library.edit(group.tracks.map(\.id)) { edit in
             if newTitle != group.title { edit.album = newTitle }
+            if genreChanged { edit.genre = newGenre }
             if artistChanged || isMixed {
                 edit.albumArtist = newArtist
                 if hasOneArtist, artistChanged { edit.artist = newArtist }
