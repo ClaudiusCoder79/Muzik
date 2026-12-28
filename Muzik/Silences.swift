@@ -12,7 +12,8 @@ enum SilenceFinder {
     static let window = 300.0
     /// The length of one measurement, in seconds.
     static let step = 0.02
-    static let shortest = 0.8
+    /// Changing speed leaves a small gap, so hurrying through shorter pauses would win nothing.
+    static let shortest = 1.2
 
     /// Pauses in a list of loudness measurements, in decibels.
     static func pauses(in levels: [Double], from origin: Double) -> [Silence] {

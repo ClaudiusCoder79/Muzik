@@ -90,8 +90,9 @@ final class Player: ObservableObject {
     /// How to mix into the next song, once both have been listened to.
     private var mixPlan: MixPlan?
     private var planTask: Task<Void, Never>?
-    /// Brings a mixed song back to its own speed.
-    private var easeTask: Task<Void, Never>?
+    /// A second copy of a mixed song, waiting to take over at the song's own speed.
+    private var twin: AVQueuePlayer?
+    private var twinTask: Task<Void, Never>?
     /// 0 to 1 while a new song fades in.
     private var blend = 1.0
     /// The pauses found so far in this file, and which part of it has been measured.
@@ -520,8 +521,7 @@ final class Player: ObservableObject {
     /// so a dead connection is never closed on the thread that draws the screen.
     private func leaveCurrentItem() {
         endBlend()
-        easeTask?.cancel()
-        easeTask = nil
+        dropTwin()
         forgetSilences()
         forgetSeek()
         itemWatcher = nil
@@ -871,8 +871,7 @@ final class Player: ObservableObject {
     /// Makes a song that's already in the player the current one.
     private func moveOn(to following: Int, _ item: AVPlayerItem) {
         forgetPlan()
-        easeTask?.cancel()
-        easeTask = nil
+        dropTwin()
         preparedItem = nil
         preparedPlayer = nil
         preparedTrackID = nil
@@ -932,20 +931,10 @@ final class Player: ObservableObject {
             // No plan in time, or no mixing: a plain fade.
             guard left <= (isMixing ? 4 : max(1, crossfade)) else { return false }
         }
-        // While this one is still easing back to its own speed, its beats come at another pace.
-        let oldRate = Double(player.rate)
-        endBlend()
         let old = player
-        if let timeObserver { old.removeTimeObserver(timeObserver) }
-        timeObserver = nil
-        playerWatcher = nil
-        itemWatcher = nil
-        fadingLevel = Double(old.volume) / max(fade, 0.02)
-        fadingPlayer = old
-        blend = 0
-        next.volume = 0
-        player = next
-        watchPlayer()
+        // Not 1 if this song is still at the speed of the last mix.
+        let oldRate = Double(old.rate)
+        switchPlayer(to: next)
         moveOn(to: following, item)
         var length = left
         var wait = 0.0
@@ -958,13 +947,7 @@ final class Player: ObservableObject {
             endBlend()
             return true
         }
-        let began = Date().addingTimeInterval(wait)
-        blendTask = Task { [weak self] in
-            while !Task.isCancelled {
-                self?.mix(Date().timeIntervalSince(began) / length)
-                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
-            }
-        }
+        runBlend(after: wait, length: length, every: 50)
         return true
     }
 
@@ -980,11 +963,17 @@ final class Player: ObservableObject {
             outAt = plan.beat.map { outAt + ((soonest - outAt) / $0).rounded(.up) * $0 } ?? soonest
         }
         let wait = max(0, (outAt - place) / speed)
+        var rate = plan.rate * speed
+        if abs(rate - 1) < 0.002 { rate = 1 }
         player.defaultRate = 1
-        player.setRate(Float(plan.rate * speed), time: CMTime(seconds: plan.inAt, preferredTimescale: 48_000),
+        player.setRate(Float(rate), time: CMTime(seconds: plan.inAt, preferredTimescale: 48_000),
                        atHostTime: clockNow + CMTime(seconds: wait, preferredTimescale: 1_000_000))
         clock.time = plan.inAt
         updateLockScreen()
+        if rate != 1 {
+            // One bar after the mix, on the first beat.
+            prepareTwin(at: plan.inAt + (plan.length + 4 * (plan.beat ?? 0.5)) * plan.rate, rate: rate)
+        }
         return (wait, max(0.5, min(plan.length, oldEnd - outAt) / speed))
     }
 
@@ -1025,21 +1014,78 @@ final class Player: ObservableObject {
         mixPlan = nil
     }
 
-    /// Goes back to the song's own speed in steps too small to notice.
-    private func easeSpeed() {
-        easeTask?.cancel()
-        easeTask = nil
-        guard isPlaying, !isSpoken, !isRadio, abs(player.rate - 1) > 0.001, player.rate > 0 else { return }
-        easeTask = Task { [weak self] in
-            while true {
-                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                guard let self, self.isPlaying, !self.isSpoken, self.player.rate > 0 else { return }
-                let off = self.player.rate - 1
-                if abs(off) <= 0.005 {
-                    self.player.rate = 1
-                    return
-                }
-                self.player.rate -= off > 0 ? 0.005 : -0.005
+    // iOS leaves a short gap each time a player's speed changes. So a mixed song is never
+    // brought back to its own speed. A second copy of it, already at that speed, takes over on the beat.
+
+    private func prepareTwin(at place: Double, rate: Double) {
+        dropTwin()
+        guard let current else { return }
+        let playing = player
+        let item = makeItem(current.url)
+        let next = AVQueuePlayer(playerItem: item)
+        next.automaticallyWaitsToMinimizeStalling = false
+        next.volume = 0
+        twin = next
+        let start = CMTime(seconds: place, preferredTimescale: 48_000)
+        twinTask = Task { [weak self] in
+            for _ in 0..<50 where item.status != .readyToPlay || next.status != .readyToPlay {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
+            // If anything goes wrong, the song just stays at the speed of the mix.
+            guard item.status == .readyToPlay, next.status == .readyToPlay else { return }
+            _ = await next.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
+            guard !Task.isCancelled else { return }
+            _ = await next.preroll(atRate: 1)
+            var left = (place - playing.currentTime().seconds) / rate
+            while left > 0.8 {
+                do { try await Task.sleep(for: .seconds(min(0.5, left - 0.6))) } catch { return }
+                left = (place - playing.currentTime().seconds) / rate
+            }
+            guard !Task.isCancelled, left > 0.1, let self, self.twin === next, self.player === playing else { return }
+            next.setRate(1, time: start, atHostTime: CMClockGetTime(CMClockGetHostTimeClock())
+                + CMTime(seconds: left, preferredTimescale: 1_000_000))
+            do { try await Task.sleep(for: .seconds(left + 0.01)) } catch { return }
+            guard !Task.isCancelled, self.twin === next, self.player === playing, self.isPlaying else { return }
+            self.twin = nil
+            self.twinTask = nil
+            // A next song lined up in the old player would be lost with it.
+            if self.preparedPlayer == nil { self.dropPrepared() }
+            self.switchPlayer(to: next)
+            self.loadedItem = item
+            self.watchItem(item)
+            self.runBlend(after: 0, length: 0.06, every: 8)
+        }
+    }
+
+    private func dropTwin() {
+        twinTask?.cancel()
+        twinTask = nil
+        twin?.pause()
+        twin = nil
+    }
+
+    /// Makes another player the main one. The old one plays on until the blend is over.
+    private func switchPlayer(to next: AVQueuePlayer) {
+        endBlend()
+        let old = player
+        if let timeObserver { old.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+        playerWatcher = nil
+        itemWatcher = nil
+        fadingLevel = Double(old.volume) / max(fade, 0.02)
+        fadingPlayer = old
+        blend = 0
+        next.volume = 0
+        player = next
+        watchPlayer()
+    }
+
+    private func runBlend(after wait: Double, length: Double, every milliseconds: Int) {
+        let began = Date().addingTimeInterval(wait)
+        blendTask = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.mix(Date().timeIntervalSince(began) / length)
+                do { try await Task.sleep(for: .milliseconds(milliseconds)) } catch { return }
             }
         }
     }
@@ -1066,7 +1112,6 @@ final class Player: ObservableObject {
         DispatchQueue.global(qos: .utility).async { box.close() }
         blend = 1
         applyVolume()
-        easeSpeed()
     }
 
     // MARK: Skipping silences
@@ -1265,8 +1310,7 @@ final class Player: ObservableObject {
     func pause() {
         player.pause()
         endBlend()
-        easeTask?.cancel()
-        easeTask = nil
+        dropTwin()
         isHurrying = false
         isPlaying = false
         if isRadio {
@@ -1304,6 +1348,9 @@ final class Player: ObservableObject {
         let end = clock.duration > 0 ? max(0, clock.duration - 0.5) : Double.greatestFiniteMagnitude
         let target = min(max(0, time), end)
         clock.time = target
+        // A jump makes a gap anyway, so this is the moment to leave the speed of a mix.
+        dropTwin()
+        if isPlaying, !isSpoken, player.rate > 0, player.rate != 1 { player.rate = 1 }
         // A jump in a stream can take a while. Give it the full time before calling the connection dead.
         streamSecondsStuck = 0
         sleepStopTime = nil
