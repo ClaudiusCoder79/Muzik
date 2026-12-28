@@ -93,6 +93,8 @@ final class Player: ObservableObject {
     /// A second copy of a mixed song, waiting to take over at the song's own speed.
     private var twin: AVQueuePlayer?
     private var twinTask: Task<Void, Never>?
+    /// What can turn down the bass of each song that's playing or waiting.
+    private let bassCuts = NSMapTable<AVPlayerItem, BassCut>.weakToStrongObjects()
     /// 0 to 1 while a new song fades in.
     private var blend = 1.0
     /// The pauses found so far in this file, and which part of it has been measured.
@@ -849,10 +851,21 @@ final class Player: ObservableObject {
         player.insert(item, after: loadedItem)
         preparedItem = item
         preparedTrackID = track.id
+        if isMixing, !isSpoken {
+            Task { [weak self] in
+                for _ in 0..<50 where item.status == .unknown {
+                    do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                }
+                // Not once it's playing.
+                guard let self, self.preparedItem === item else { return }
+                self.addBassCut(item)
+            }
+        }
     }
 
     /// Call when what comes next has changed.
     private func dropPrepared() {
+        if let loadedItem { bassCuts.object(forKey: loadedItem)?.swap = nil }
         forgetPlan()
         if let preparedItem, preparedPlayer == nil { player.remove(preparedItem) }
         preparedPlayer = nil
@@ -974,7 +987,9 @@ final class Player: ObservableObject {
             // One bar after the mix, on the first beat.
             prepareTwin(at: plan.inAt + (plan.length + 4 * (plan.beat ?? 0.5)) * plan.rate, rate: rate)
         }
-        return (wait, max(0.5, min(plan.length, oldEnd - outAt) / speed))
+        let length = max(0.5, min(plan.length, oldEnd - outAt))
+        if let loadedItem { swapBass(from: old.currentItem, to: loadedItem, plan, outAt: outAt, length: length) }
+        return (wait, length / speed)
     }
 
     /// Listens to the end of this song and the start of the next, and decides how to join them.
@@ -999,13 +1014,38 @@ final class Player: ObservableObject {
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
             }
             guard item.status == .readyToPlay, next.status == .readyToPlay else { return }
+            guard let self, self.preparedPlayer === next else { return }
+            self.addBassCut(item)
+            // Before it gets ready to play, so the very first sound has no bass.
+            self.swapBass(from: nil, to: item, plan, outAt: plan.outAt, length: plan.length)
             _ = await next.seek(to: CMTime(seconds: plan.inAt, preferredTimescale: 48_000),
                                 toleranceBefore: .zero, toleranceAfter: .zero)
             // It may have been dropped or started meanwhile.
-            guard !Task.isCancelled, let self, self.preparedPlayer === next else { return }
+            guard !Task.isCancelled, self.preparedPlayer === next else { return }
             self.mixPlan = plan
+            self.swapBass(from: self.loadedItem, to: item, plan, outAt: plan.outAt, length: plan.length)
             _ = await next.preroll(atRate: Float(plan.rate))
         }
+    }
+
+    // MARK: Swapping the bass
+    // Two basslines at once sound muddy. Halfway through a mix, on the first beat of a bar, the old
+    // song's bass goes and the new one's comes in.
+
+    nonisolated static let bassSwapKey = "bassSwap"
+
+    private func addBassCut(_ item: AVPlayerItem) {
+        guard isMixing, settings.object(forKey: Self.bassSwapKey) as? Bool ?? true,
+              bassCuts.object(forKey: item) == nil, let cut = BassTap.add(to: item) else { return }
+        bassCuts.setObject(cut, forKey: item)
+    }
+
+    /// Only when the beats match, and only if both songs can do it. Otherwise one would be left without bass.
+    private func swapBass(from old: AVPlayerItem?, to new: AVPlayerItem, _ plan: MixPlan, outAt: Double, length: Double) {
+        guard let beat = plan.beat, let newCut = bassCuts.object(forKey: new),
+              let playing = old ?? loadedItem, let oldCut = bassCuts.object(forKey: playing) else { return }
+        newCut.swap = BassCut.Swap(at: plan.inAt + length / 2 * plan.rate, over: beat * plan.rate, comesIn: true)
+        if old != nil { oldCut.swap = BassCut.Swap(at: outAt + length / 2, over: beat, comesIn: false) }
     }
 
     private func forgetPlan() {
@@ -1033,6 +1073,7 @@ final class Player: ObservableObject {
             }
             // If anything goes wrong, the song just stays at the speed of the mix.
             guard item.status == .readyToPlay, next.status == .readyToPlay else { return }
+            self?.addBassCut(item)
             _ = await next.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
             guard !Task.isCancelled else { return }
             _ = await next.preroll(atRate: 1)
@@ -1048,6 +1089,8 @@ final class Player: ObservableObject {
             guard !Task.isCancelled, self.twin === next, self.player === playing, self.isPlaying else { return }
             self.twin = nil
             self.twinTask = nil
+            // The next mix may have been planned already.
+            if let before = self.loadedItem { self.bassCuts.object(forKey: item)?.swap = self.bassCuts.object(forKey: before)?.swap }
             // A next song lined up in the old player would be lost with it.
             if self.preparedPlayer == nil { self.dropPrepared() }
             self.switchPlayer(to: next)
@@ -1107,6 +1150,8 @@ final class Player: ObservableObject {
         blendTask = nil
         guard let old = fadingPlayer else { return }
         fadingPlayer = nil
+        // Whatever happens, the song that's left has all its bass.
+        if let loadedItem, let cut = bassCuts.object(forKey: loadedItem), cut.swap?.comesIn == true { cut.swap = nil }
         old.pause()
         let box = OldPlayer(old)
         DispatchQueue.global(qos: .utility).async { box.close() }
@@ -1261,6 +1306,7 @@ final class Player: ObservableObject {
             if let length = loadedItem?.duration, length.isNumeric, length.seconds > 0 {
                 clock.duration = length.seconds
             }
+            if let loadedItem, !isSpoken, !loadedFromWeb { addBassCut(loadedItem) }
             if start > 0 { moveTo(start) }
             if isPlaying { startAudio() }
             updateLockScreen()

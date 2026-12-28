@@ -50,6 +50,7 @@ struct SettingsView: View {
     @AppStorage(Player.smartRewindKey) private var smartRewind = true
     @AppStorage(Player.crossfadeKey) private var crossfade = 0
     @AppStorage(Player.skipSilenceKey) private var skipSilence = false
+    @AppStorage(Player.bassSwapKey) private var bassSwap = true
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Library.autoArtworkKey) private var autoArtwork = true
     @AppStorage("autoDeleteEpisodes") private var autoDelete = true
@@ -86,6 +87,7 @@ struct SettingsView: View {
                         Text("Mix on the beat").tag(Player.mixValue)
                         ForEach([2, 4, 6, 8, 10, 12], id: \.self) { Text("Crossfade \($0) seconds").tag($0) }
                     }
+                    if crossfade == Player.mixValue { Toggle("Swap the bass in mixes", isOn: $bassSwap) }
                     Toggle("Smart rewind in audiobooks", isOn: $smartRewind)
                 } header: {
                     Text("Music and audiobooks")
