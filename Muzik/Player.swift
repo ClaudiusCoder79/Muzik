@@ -87,6 +87,11 @@ final class Player: ObservableObject {
     private var fadingPlayer: AVPlayer?
     private var fadingLevel = 1.0
     private var blendTask: Task<Void, Never>?
+    /// How to mix into the next song, once both have been listened to.
+    private var mixPlan: MixPlan?
+    private var planTask: Task<Void, Never>?
+    /// Brings a mixed song back to its own speed.
+    private var easeTask: Task<Void, Never>?
     /// 0 to 1 while a new song fades in.
     private var blend = 1.0
     /// The pauses found so far in this file, and which part of it has been measured.
@@ -515,6 +520,8 @@ final class Player: ObservableObject {
     /// so a dead connection is never closed on the thread that draws the screen.
     private func leaveCurrentItem() {
         endBlend()
+        easeTask?.cancel()
+        easeTask = nil
         forgetSilences()
         forgetSeek()
         itemWatcher = nil
@@ -806,10 +813,13 @@ final class Player: ObservableObject {
 
     /// Makes this the only thing in the player.
     private func put(_ item: AVPlayerItem?) {
+        forgetPlan()
         preparedItem = nil
         preparedPlayer = nil
         preparedTrackID = nil
         loadedItem = item
+        // Mixing turns this off to start exactly on time.
+        player.automaticallyWaitsToMinimizeStalling = true
         player.removeAllItems()
         if let item { player.insert(item, after: nil) }
     }
@@ -822,15 +832,17 @@ final class Player: ObservableObject {
 
     private func prepareNext(_ now: Double) {
         guard preparedItem == nil, !isPodcast, !loadedFromWeb, sleep != .endOfChapter,
-              isBook || repeatMode != .one, clock.duration > 0, clock.duration - now < 15 + crossfade,
+              isBook || repeatMode != .one, clock.duration > 0, clock.duration - now < (isMixing ? 60 : 15 + crossfade),
               let loadedItem, let following = followingIndex else { return }
         let track = queue[following]
         guard track.streamURL == nil, FileManager.default.fileExists(atPath: track.url.path) else { return }
         let item = makeItem(track.url)
         if canBlend(into: following) {
-            preparedPlayer = AVQueuePlayer(playerItem: item)
+            let next = AVQueuePlayer(playerItem: item)
+            preparedPlayer = next
             preparedItem = item
             preparedTrackID = track.id
+            if isMixing { planMix(next, item) }
             return
         }
         guard player.canInsert(item, after: loadedItem) else { return }
@@ -841,6 +853,7 @@ final class Player: ObservableObject {
 
     /// Call when what comes next has changed.
     private func dropPrepared() {
+        forgetPlan()
         if let preparedItem, preparedPlayer == nil { player.remove(preparedItem) }
         preparedPlayer = nil
         preparedItem = nil
@@ -857,6 +870,9 @@ final class Player: ObservableObject {
 
     /// Makes a song that's already in the player the current one.
     private func moveOn(to following: Int, _ item: AVPlayerItem) {
+        forgetPlan()
+        easeTask?.cancel()
+        easeTask = nil
         preparedItem = nil
         preparedPlayer = nil
         preparedTrackID = nil
@@ -879,18 +895,24 @@ final class Player: ObservableObject {
         findChapters(queue[following].url)
     }
 
-    // MARK: Crossfade
+    // MARK: Crossfade and mix
     // The next song starts in a second player while this one fades out in its own.
+    // With a crossfade that takes a set time. A mix listens to both songs first, and brings the
+    // next one in on the beat, at the same speed.
 
     nonisolated static let crossfadeKey = "crossfadeSeconds"
 
+    /// The setting's value for mixing. Above zero it's the seconds of a crossfade.
+    nonisolated static let mixValue = -1
+
+    private var isMixing: Bool { settings.integer(forKey: Self.crossfadeKey) == Self.mixValue }
     private var crossfade: Double { Double(max(0, min(12, settings.integer(forKey: Self.crossfadeKey)))) }
 
     /// Not for books, very short songs, or an album playing in order, where songs may be meant to run on.
     private func canBlend(into following: Int) -> Bool {
-        guard crossfade > 0, !isSpoken, let current else { return false }
+        guard isMixing || crossfade > 0, !isSpoken, let current else { return false }
         let next = queue[following]
-        guard min(clock.duration, next.duration) >= crossfade * 3 else { return false }
+        guard min(clock.duration, next.duration) >= (isMixing ? 60 : crossfade * 3) else { return false }
         let isSameAlbum = !next.album.isEmpty && next.album == current.album && next.folder == current.folder
         let isNextOnAlbum = isSameAlbum && next.trackNumber == current.trackNumber + 1
         return !isNextOnAlbum
@@ -900,8 +922,18 @@ final class Player: ObservableObject {
     private func blendIfDue(_ now: Double) -> Bool {
         let left = clock.duration - now
         guard let next = preparedPlayer, let item = preparedItem, item.status == .readyToPlay,
-              left > 0.5, left <= max(1, crossfade), sleep != .endOfChapter,
+              left > 0.5, sleep != .endOfChapter,
               let following = followingIndex, queue[following].id == preparedTrackID else { return false }
+        let plan = mixPlan
+        if let plan {
+            // Just over one tick early, so the start can be set to the exact moment.
+            guard plan.outAt - now <= 1.1 else { return false }
+        } else {
+            // No plan in time, or no mixing: a plain fade.
+            guard left <= (isMixing ? 4 : max(1, crossfade)) else { return false }
+        }
+        // While this one is still easing back to its own speed, its beats come at another pace.
+        let oldRate = Double(player.rate)
         endBlend()
         let old = player
         if let timeObserver { old.removeTimeObserver(timeObserver) }
@@ -915,19 +947,101 @@ final class Player: ObservableObject {
         player = next
         watchPlayer()
         moveOn(to: following, item)
-        startAudio()
+        var length = left
+        var wait = 0.0
+        if let plan {
+            (wait, length) = startMix(plan, old: old, oldRate: oldRate, oldEnd: now + left)
+        } else {
+            startAudio()
+        }
         guard isPlaying else {
             endBlend()
             return true
         }
-        let began = Date()
+        let began = Date().addingTimeInterval(wait)
         blendTask = Task { [weak self] in
             while !Task.isCancelled {
-                self?.mix(Date().timeIntervalSince(began) / left)
+                self?.mix(Date().timeIntervalSince(began) / length)
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
             }
         }
         return true
+    }
+
+    /// Starts the new song at the exact moment. Gives how long until then, and how long the mix takes.
+    private func startMix(_ plan: MixPlan, old: AVPlayer, oldRate: Double, oldEnd: Double) -> (Double, Double) {
+        let speed = oldRate > 0 ? oldRate : 1
+        let place = old.currentTime().seconds
+        let clockNow = CMClockGetTime(CMClockGetHostTimeClock())
+        var outAt = plan.outAt
+        // Too late for the planned moment, for example after a jump. Take the next beat.
+        let soonest = place + 0.15 * speed
+        if outAt < soonest {
+            outAt = plan.beat.map { outAt + ((soonest - outAt) / $0).rounded(.up) * $0 } ?? soonest
+        }
+        let wait = max(0, (outAt - place) / speed)
+        player.defaultRate = 1
+        player.setRate(Float(plan.rate * speed), time: CMTime(seconds: plan.inAt, preferredTimescale: 48_000),
+                       atHostTime: clockNow + CMTime(seconds: wait, preferredTimescale: 1_000_000))
+        clock.time = plan.inAt
+        updateLockScreen()
+        return (wait, max(0.5, min(plan.length, oldEnd - outAt) / speed))
+    }
+
+    /// Listens to the end of this song and the start of the next, and decides how to join them.
+    private func planMix(_ next: AVQueuePlayer, _ item: AVPlayerItem) {
+        guard let loadedItem else { return }
+        // Needed for starting at an exact moment. Files on this device never have to wait.
+        next.automaticallyWaitsToMinimizeStalling = false
+        // Sounds better than the one for speech when music changes speed.
+        item.audioTimePitchAlgorithm = .spectral
+        let oldAsset = loadedItem.asset, newAsset = item.asset
+        let window = 45.0
+        let start = max(0, clock.duration - window)
+        planTask = Task { [weak self] in
+            let work = Task.detached(priority: .utility) { () -> MixPlan? in
+                guard let ending = await SoundReader.edge(oldAsset, from: start, length: window),
+                      let opening = await SoundReader.edge(newAsset, from: 0, length: window) else { return nil }
+                return MixPlan.make(ending: ending, opening: opening)
+            }
+            let plan = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            guard let plan, !Task.isCancelled else { return }
+            for _ in 0..<100 where item.status != .readyToPlay || next.status != .readyToPlay {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
+            guard item.status == .readyToPlay, next.status == .readyToPlay else { return }
+            _ = await next.seek(to: CMTime(seconds: plan.inAt, preferredTimescale: 48_000),
+                                toleranceBefore: .zero, toleranceAfter: .zero)
+            // It may have been dropped or started meanwhile.
+            guard !Task.isCancelled, let self, self.preparedPlayer === next else { return }
+            self.mixPlan = plan
+            _ = await next.preroll(atRate: Float(plan.rate))
+        }
+    }
+
+    private func forgetPlan() {
+        planTask?.cancel()
+        planTask = nil
+        mixPlan = nil
+    }
+
+    /// Goes back to the song's own speed in steps too small to notice.
+    private func easeSpeed() {
+        easeTask?.cancel()
+        easeTask = nil
+        guard isPlaying, !isSpoken, !isRadio, abs(player.rate - 1) > 0.001, player.rate > 0 else { return }
+        easeTask = Task { [weak self] in
+            while true {
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard let self, self.isPlaying, !self.isSpoken, self.player.rate > 0 else { return }
+                let off = self.player.rate - 1
+                if abs(off) <= 0.005 {
+                    self.player.rate = 1
+                    return
+                }
+                self.player.rate -= off > 0 ? 0.005 : -0.005
+            }
+        }
     }
 
     /// How far the mix has got, from 0 to 1. Together the two songs stay about equally loud.
@@ -952,6 +1066,7 @@ final class Player: ObservableObject {
         DispatchQueue.global(qos: .utility).async { box.close() }
         blend = 1
         applyVolume()
+        easeSpeed()
     }
 
     // MARK: Skipping silences
@@ -1150,6 +1265,8 @@ final class Player: ObservableObject {
     func pause() {
         player.pause()
         endBlend()
+        easeTask?.cancel()
+        easeTask = nil
         isHurrying = false
         isPlaying = false
         if isRadio {

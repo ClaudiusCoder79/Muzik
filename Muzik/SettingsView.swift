@@ -81,16 +81,18 @@ struct SettingsView: View {
                     Toggle("Download missing artwork", isOn: $autoArtwork)
                     Toggle("Even volume", isOn: $evenVolume)
                         .onChange(of: evenVolume) { player.applyVolume() }
-                    Picker("Crossfade", selection: $crossfade) {
+                    Picker("Between songs", selection: $crossfade) {
                         Text("Off").tag(0)
-                        ForEach([2, 4, 6, 8, 10, 12], id: \.self) { Text("\($0) seconds").tag($0) }
+                        Text("Mix on the beat").tag(Player.mixValue)
+                        ForEach([2, 4, 6, 8, 10, 12], id: \.self) { Text("Crossfade \($0) seconds").tag($0) }
                     }
                     Toggle("Smart rewind in audiobooks", isOn: $smartRewind)
                 } header: {
                     Text("Music and audiobooks")
                 } footer: {
                     Text("Even volume turns loud songs down to match quiet ones. It only works on files with ReplayGain tags. "
-                        + "Crossfade mixes the end of one song into the next. An album played in order still runs straight on. "
+                        + "Mix on the beat joins songs like a DJ: it skips quiet starts and endings, and matches the speed and the beat "
+                        + "when the two songs are close enough. If not, you hear a short fade. An album played in order still runs straight on. "
                         + "Smart rewind goes back 10 to 30 seconds when you return to a book after a break.")
                 }
                 Section {

@@ -51,9 +51,36 @@ enum SilenceFinder {
 
     /// Measures part of a file. Nil if it can't be read.
     static func find(in asset: AVAsset, from start: Double, length: Double) async -> [Silence]? {
+        let size = Int(SoundReader.rate * step)
+        var levels: [Double] = []
+        var energy = 0.0
+        var count = 0
+        let origin = await SoundReader.read(asset, from: start, length: length) { samples in
+            for sample in samples {
+                let value = Double(sample) / 32768
+                energy += value * value
+                count += 1
+                if count == size {
+                    levels.append(10 * log10(energy / Double(size) + 1e-10))
+                    energy = 0
+                    count = 0
+                }
+            }
+        }
+        guard let origin else { return nil }
+        return pauses(in: levels, from: origin)
+    }
+}
+
+/// Reads the sound of a file as plain numbers: one channel, 8000 a second. That's enough to measure it.
+enum SoundReader {
+    static let rate = 8000.0
+
+    /// Gives the time of the first sample, or nil if the file can't be read.
+    static func read(_ asset: AVAsset, from start: Double, length: Double,
+                     use: ([Int16]) -> Void) async -> Double? {
         guard let track = (try? await asset.loadTracks(withMediaType: .audio))?.first,
               let reader = try? AVAssetReader(asset: asset) else { return nil }
-        let rate = 8000.0
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: rate,
@@ -70,11 +97,7 @@ enum SilenceFinder {
                                        duration: CMTime(seconds: length, preferredTimescale: 1000))
         guard reader.startReading() else { return nil }
 
-        let size = Int(rate * step)
         var origin: Double?
-        var levels: [Double] = []
-        var energy = 0.0
-        var count = 0
         while let buffer = output.copyNextSampleBuffer() {
             if Task.isCancelled {
                 reader.cancelReading()
@@ -93,18 +116,16 @@ enum SilenceFinder {
                 return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: target.count, destination: base)
             }
             guard status == noErr else { return nil }
-            for sample in samples {
-                let value = Double(sample) / 32768
-                energy += value * value
-                count += 1
-                if count == size {
-                    levels.append(10 * log10(energy / Double(size) + 1e-10))
-                    energy = 0
-                    count = 0
-                }
-            }
+            use(samples)
         }
         guard reader.status == .completed else { return nil }
-        return pauses(in: levels, from: origin ?? start)
+        return origin ?? start
+    }
+
+    /// Finds the beat, and where the music is, in part of a song.
+    static func edge(_ asset: AVAsset, from start: Double, length: Double) async -> SongEdge? {
+        var all: [Int16] = []
+        guard let origin = await read(asset, from: start, length: length, use: { all += $0 }) else { return nil }
+        return BeatFinder.edge(all, from: origin)
     }
 }
