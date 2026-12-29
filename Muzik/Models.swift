@@ -115,6 +115,9 @@ enum Folders {
     static let playlists = support.appendingPathComponent("playlists.json")
     /// Smart playlists.
     static let rules = support.appendingPathComponent("rules.json")
+    /// How each song sounds, and the choices made for the moods.
+    static let sounds = support.appendingPathComponent("sounds.json")
+    static let moods = support.appendingPathComponent("moods.json")
 
     static let listening = support.appendingPathComponent("listening.json")
     static let stations = support.appendingPathComponent("stations.json")

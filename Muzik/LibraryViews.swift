@@ -19,7 +19,7 @@ struct RootView: View {
 
     /// What the iPad's sidebar can show.
     enum Place: Hashable {
-        case music, books, podcasts, radio, smart(SmartList), rules(UUID), playlist(UUID)
+        case music, books, podcasts, radio, smart(SmartList), mood(Mood), rules(UUID), playlist(UUID)
     }
 
     var body: some View {
@@ -141,6 +141,11 @@ struct RootView: View {
                         Label(list.name, systemImage: "wand.and.stars").tag(Place.rules(list.id))
                     }
                 }
+                Section("Moods") {
+                    ForEach(Mood.allCases) { mood in
+                        Label(mood.name, systemImage: mood.icon).tag(Place.mood(mood))
+                    }
+                }
                 if !playlists.playlists.isEmpty {
                     Section("Playlists") {
                         ForEach(playlists.playlists) { list in
@@ -170,6 +175,7 @@ struct RootView: View {
         case .podcasts: PodcastsTab(openPlayer: openPlayer)
         case .radio: RadioTab(openPlayer: openPlayer)
         case .smart(let list): withBar(SmartListView(list: list).id(list))
+        case .mood(let mood): withBar(MoodView(mood: mood).id(mood))
         case .rules(let id): withBar(RuleListView(id: id).id(id))
         case .playlist(let id): withBar(PlaylistView(id: id).id(id))
         }
@@ -239,6 +245,8 @@ struct LibraryTab: View {
                 .navigationDestination(for: UUID.self) { PlaylistView(id: $0) }
                 .navigationDestination(for: SmartList.self) { SmartListView(list: $0) }
                 .navigationDestination(for: RuleListID.self) { RuleListView(id: $0.id) }
+                .navigationDestination(for: MoodsPage.self) { _ in MoodsView() }
+                .navigationDestination(for: Mood.self) { MoodView(mood: $0) }
                 .searchable(text: $search)
                 .refreshable { await library.scan() }
                 .toolbar { tools }
@@ -504,6 +512,20 @@ struct LibraryTab: View {
             }
             .listRowSeparator(.hidden)
             if search.isEmpty {
+                NavigationLink(value: MoodsPage()) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "face.smiling")
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                            .frame(width: 52, height: 52)
+                            .background(LinearGradient(colors: [.pink, .orange], startPoint: .topLeading, endPoint: .bottomTrailing),
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Moods")
+                            Text("Love, Morning, Happy day, Chill out…").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                }
                 ForEach(SmartList.allCases) { list in
                     NavigationLink(value: list) {
                         HStack(spacing: 12) {

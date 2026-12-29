@@ -10,6 +10,7 @@ final class Services {
     let player = Player()
     let playlists = PlaylistStore()
     let rules = RuleStore()
+    let moods = MoodStore()
     let podcasts = PodcastStore()
     let stations = StationStore()
     let downloads = EpisodeDownloads()
@@ -27,6 +28,7 @@ struct MuzikApp: App {
     @StateObject private var player = Services.shared.player
     @StateObject private var playlists = Services.shared.playlists
     @StateObject private var rules = Services.shared.rules
+    @StateObject private var moods = Services.shared.moods
     @StateObject private var podcasts = Services.shared.podcasts
     @StateObject private var stations = Services.shared.stations
     @StateObject private var downloads = Services.shared.downloads
@@ -41,6 +43,7 @@ struct MuzikApp: App {
                 .environmentObject(player)
                 .environmentObject(playlists)
                 .environmentObject(rules)
+                .environmentObject(moods)
                 .environmentObject(podcasts)
                 .environmentObject(downloads)
                 .environmentObject(stations)
@@ -61,7 +64,10 @@ struct MuzikApp: App {
             if phase == .active {
                 podcasts.appShown()
                 // Pick up any files copied over since last time.
-                Task { await library.scan() }
+                Task {
+                    await library.scan()
+                    moods.continueIfStarted(library.allSongs)
+                }
                 Task { await podcasts.refreshIfNeeded() }
             } else {
                 player.saveState()
