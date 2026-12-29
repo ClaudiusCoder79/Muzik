@@ -72,6 +72,8 @@ struct PlayerView: View {
     @Environment(\.verticalSizeClass) private var height
     @State private var showList = false
     @State private var showBookmarks = false
+    @State private var showEpisode = false
+    @EnvironmentObject private var podcasts: PodcastStore
     @State private var showLyrics = false
     @AppStorage(LyricsView.key) private var lyricsOn = true
     @AppStorage(Player.skipSilenceKey) private var skipSilence = false
@@ -92,6 +94,15 @@ struct PlayerView: View {
                 BookmarksView(bookID: bookID, place: bookPlace) { mark in
                     player.goTo(trackID: mark.trackID, time: mark.time)
                 }
+            } else if player.isPodcast, let episode = player.current {
+                BookmarksView(bookID: episode.id, place: bookPlace, kind: "episode") { mark in
+                    player.playEpisode(episode, at: mark.time)
+                }
+            }
+        }
+        .sheet(isPresented: $showEpisode) {
+            if player.isPodcast, let episode = player.current {
+                EpisodeView(item: EpisodeItem(episode, in: podcasts.podcasts))
             }
         }
         .alert("Something went wrong", isPresented: Binding(
@@ -135,7 +146,21 @@ struct PlayerView: View {
                         .font(.title2.bold())
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
-                    Text(subtitle).foregroundStyle(.secondary).lineLimit(1)
+                    if player.isPodcast, !player.isRadio {
+                        Button { showEpisode = true } label: {
+                            HStack(spacing: 5) {
+                                Text(subtitle).lineLimit(1)
+                                Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                            }
+                            .frame(minHeight: 32)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHint("Shows the episode's notes")
+                    } else {
+                        Text(subtitle).foregroundStyle(.secondary).lineLimit(1)
+                    }
                     if isSong, let id = player.current?.id {
                         HStack(spacing: 24) {
                             HeartButton(isOn: listening.isFavourite(id)) { listening.toggleFavourite(id) }
@@ -255,7 +280,15 @@ struct PlayerView: View {
             }
             Spacer()
             sleepMenu
-            if player.isBook {
+            if player.isPodcast {
+                Spacer()
+                Button { showEpisode = true } label: {
+                    Image(systemName: "doc.text").frame(width: 44, height: 44)
+                }
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Episode notes")
+            }
+            if player.isSpoken {
                 Spacer()
                 Button { showBookmarks = true } label: {
                     Image(systemName: "bookmark").frame(width: 44, height: 44)

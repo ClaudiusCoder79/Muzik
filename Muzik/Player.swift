@@ -646,6 +646,18 @@ final class Player: ObservableObject {
         startEpisode(episode, autoplay: true)
     }
 
+    /// Plays an episode from a bookmark or a time in its notes.
+    func playEpisode(_ episode: Track, at time: Double) {
+        if isPodcast, current?.id == episode.id {
+            seek(to: time)
+            if !isPlaying { resume() }
+            return
+        }
+        // Starts there straight away, without loading the old place first.
+        episodes[episode.id] = EpisodeState(time: time)
+        playEpisode(episode)
+    }
+
     private func startEpisode(_ episode: Track, autoplay: Bool) {
         bookID = nil
         isPodcast = true

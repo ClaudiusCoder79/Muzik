@@ -60,7 +60,7 @@ struct HeartButton: View {
     }
 }
 
-/// The bookmarks in one book.
+/// The bookmarks in one book or episode, in a window of their own.
 struct BookmarksView: View {
     struct Spot {
         let trackID: String
@@ -71,60 +71,80 @@ struct BookmarksView: View {
     let bookID: String
     /// Where the listener is now. Nil if the book isn't open in the player.
     let place: Spot?
+    var kind = "book"
     let open: (Bookmark) -> Void
 
-    @EnvironmentObject private var listening: ListeningStore
     @Environment(\.dismiss) private var dismiss
-    @State private var note = ""
-    /// Where the book was when this opened, so it stays put while you type.
-    @State private var spot: Spot?
-    @State private var editing: Bookmark?
-    @State private var newNote = ""
 
     var body: some View {
-        let marks = listening.bookmarks(in: bookID)
         NavigationStack {
-            List {
-                if let spot {
-                    Section("Bookmark this place") {
-                        TextField("Note (if you like)", text: $note)
-                        Button { add(spot) } label: {
-                            Label("Save bookmark at " + clockText(spot.time), systemImage: "bookmark.fill")
-                        }
-                    }
-                }
-                Section("Bookmarks") {
-                    if marks.isEmpty {
-                        Text(place == nil ? "Open the book in the player to add a bookmark." : "No bookmarks yet.")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(marks) { row($0) }
-                }
-            }
-            .onAppear { if spot == nil { spot = place } }
+            BookmarkList(bookID: bookID, place: place, kind: kind, open: { mark in
+                open(mark)
+                dismiss()
+            }, added: { dismiss() })
             .navigationTitle("Bookmarks")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
             }
-            .alert("Edit note", isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
-                TextField("Note", text: $newNote)
-                Button("Save") {
-                    if let editing { listening.setNote(newNote.trimmingCharacters(in: .whitespacesAndNewlines), of: editing.id) }
+        }
+    }
+}
+
+struct BookmarkList: View {
+    let bookID: String
+    let place: BookmarksView.Spot?
+    /// "book" or "episode"
+    let kind: String
+    let open: (Bookmark) -> Void
+    var added: () -> Void = {}
+
+    @EnvironmentObject private var listening: ListeningStore
+    @State private var note = ""
+    /// Where the listener was when this opened, so it stays put while you type.
+    @State private var spot: BookmarksView.Spot?
+    @State private var editing: Bookmark?
+    @State private var newNote = ""
+
+    private var marks: [Bookmark] {
+        let all = listening.bookmarks(in: bookID)
+        // An episode is one file, so its bookmarks can go in the order they come up.
+        return kind == "episode" ? all.sorted { $0.time < $1.time } : all
+    }
+
+    var body: some View {
+        List {
+            if let spot {
+                Section("Bookmark this place") {
+                    TextField("Note (if you like)", text: $note)
+                    Button { add(spot) } label: {
+                        Label("Save bookmark at " + clockText(spot.time), systemImage: "bookmark.fill")
+                    }
                 }
-                Button("Cancel", role: .cancel) {}
             }
+            Section("Bookmarks") {
+                if marks.isEmpty {
+                    Text(place == nil ? "Play the \(kind) to add a bookmark." : "No bookmarks yet.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(marks) { row($0) }
+            }
+        }
+        .onAppear { if spot == nil { spot = place } }
+        .alert("Edit note", isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
+            TextField("Note", text: $newNote)
+            Button("Save") {
+                if let editing { listening.setNote(newNote.trimmingCharacters(in: .whitespacesAndNewlines), of: editing.id) }
+            }
+            Button("Cancel", role: .cancel) {}
         }
     }
 
     private func row(_ mark: Bookmark) -> some View {
-        Button {
-            open(mark)
-            dismiss()
-        } label: {
+        Button { open(mark) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 if !mark.note.isEmpty { Text(mark.note).font(.body.weight(.medium)) }
-                Text(mark.trackTitle + " · " + clockText(mark.time))
+                Text(kind == "episode" ? clockText(mark.time) : mark.trackTitle + " · " + clockText(mark.time))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Text(mark.created.formatted(date: .abbreviated, time: .shortened))
@@ -145,10 +165,12 @@ struct BookmarksView: View {
         }
     }
 
-    private func add(_ place: Spot) {
+    private func add(_ place: BookmarksView.Spot) {
         listening.add(Bookmark(bookID: bookID, trackID: place.trackID, trackTitle: place.title, time: place.time,
                                note: note.trimmingCharacters(in: .whitespacesAndNewlines)))
-        dismiss()
+        note = ""
+        spot = self.place
+        added()
     }
 }
 

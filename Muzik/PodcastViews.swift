@@ -3,7 +3,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 enum PodcastSection: String, CaseIterable {
-    case shows = "Shows", new = "New", started = "Started", downloaded = "Saved"
+    case shows = "Shows", new = "New", started = "Started", downloaded = "Saved", starred = "Starred"
 }
 
 /// An episode together with the podcast it belongs to.
@@ -12,6 +12,25 @@ struct EpisodeItem: Identifiable, Hashable {
     let episode: Episode
     var id: String { episode.id }
     var track: Track { podcast.track(episode) }
+
+    init(podcast: Podcast, episode: Episode) {
+        self.podcast = podcast
+        self.episode = episode
+    }
+
+    /// The episode in the player. Its podcast may not be followed any more; then there are no notes.
+    init(_ track: Track, in podcasts: [Podcast]) {
+        for show in podcasts where track.id.hasPrefix("podcast:" + show.id + "|") {
+            if let episode = show.episodes.first(where: { $0.id == track.id }) {
+                self.init(podcast: show, episode: episode)
+                return
+            }
+        }
+        let show = Podcast(id: "", title: track.artist, author: "", about: "", artworkURL: nil, artwork: track.artwork,
+                           followedAt: Date(), episodes: [])
+        self.init(podcast: show, episode: Episode(id: track.id, title: track.title, date: nil, duration: track.duration,
+                                                  audio: track.streamURL ?? "", notes: "", isVideo: track.isVideo))
+    }
 
     static func == (a: EpisodeItem, b: EpisodeItem) -> Bool { a.id == b.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
@@ -23,6 +42,7 @@ struct PodcastsTab: View {
     @EnvironmentObject private var podcasts: PodcastStore
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var downloads: EpisodeDownloads
+    @EnvironmentObject private var listening: ListeningStore
     @State private var section = PodcastSection.shows
     @State private var isAdding = false
     @State private var showSettings = false
@@ -166,6 +186,7 @@ struct PodcastsTab: View {
     }
 
     private var episodes: [EpisodeItem] {
+        let stars = Set(listening.saved.favourites)
         let all = podcasts.podcasts.flatMap { show -> [EpisodeItem] in
             let chosen: [Episode]
             switch section {
@@ -173,6 +194,7 @@ struct PodcastsTab: View {
             case .started: chosen = show.episodes.filter { (player.episodes[$0.id]?.time ?? 0) > 0 }
             case .downloaded:
                 chosen = show.episodes.filter { downloads.finished[$0.id] != nil || downloads.progress[$0.id] != nil }
+            case .starred: chosen = show.episodes.filter { stars.contains($0.id) }
             case .shows: chosen = []
             }
             return chosen.map { EpisodeItem(podcast: show, episode: $0) }
@@ -184,6 +206,7 @@ struct PodcastsTab: View {
         switch section {
         case .new: return "You're up to date."
         case .started: return "Episodes you've started will show here."
+        case .starred: return "Tap the star on an episode's page to keep it here."
         default: return "Episodes you download will show here."
         }
     }
@@ -354,11 +377,13 @@ struct PodcastView: View {
                     .foregroundStyle(.secondary)
             }
             if !show.about.isEmpty {
-                Text(show.about)
+                NotesText(notes: show.about)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(showsAbout ? nil : 3)
-                    .onTapGesture { showsAbout.toggle() }
+                Button(showsAbout ? "Show less" : "Show more") { showsAbout.toggle() }
+                    .font(.subheadline.weight(.semibold))
+                    .buttonStyle(.borderless)
             }
         }
         .padding(.vertical, 6)
@@ -393,62 +418,6 @@ struct PodcastView: View {
         player.removeFromUpNext(Set(ids))
         dismiss()
         podcasts.unfollow(show.id)
-    }
-}
-
-/// An episode's notes and buttons.
-struct EpisodeView: View {
-    let item: EpisodeItem
-
-    @EnvironmentObject private var player: Player
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        let isPlayed = player.episodes[item.id]?.isPlayed == true
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack(spacing: 14) {
-                        ArtworkView(name: item.podcast.artwork, corner: 10).frame(width: 84, height: 84)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(item.episode.title).font(.headline)
-                            Text(item.podcast.title).font(.subheadline).foregroundStyle(.secondary)
-                        }
-                    }
-                    Button {
-                        player.playEpisode(item.track)
-                        dismiss()
-                    } label: {
-                        Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-
-                    VStack(alignment: .leading, spacing: 14) {
-                        DownloadButton(track: item.track)
-                        Button { player.addToUpNext(item.track, first: true); dismiss() } label: {
-                            Label("Play next", systemImage: "text.insert")
-                        }
-                        Button { player.addToUpNext(item.track, first: false); dismiss() } label: {
-                            Label("Play last", systemImage: "text.append")
-                        }
-                        Button { player.setPlayed([item.id], !isPlayed) } label: {
-                            Label(isPlayed ? "Mark as not played" : "Mark as played", systemImage: "checkmark.circle")
-                        }
-                    }
-                    Divider()
-                    Text(item.episode.notes.isEmpty ? "This episode has no notes." : item.episode.notes)
-                        .textSelection(.enabled)
-                }
-                .padding()
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .navigationTitle("Episode")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
-            }
-        }
     }
 }
 

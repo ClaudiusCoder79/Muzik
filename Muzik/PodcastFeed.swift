@@ -8,6 +8,11 @@ struct Episode: Codable, Identifiable, Hashable, Sendable {
     let audio: String
     let notes: String
     var isVideo: Bool? = nil
+    /// The episode's own web page, and the size of its file in bytes, if the feed says.
+    var link: String? = nil
+    var size: Int? = nil
+
+    var shareAddress: URL? { URL(string: isWebAddress(link) ? link ?? audio : audio) }
 }
 
 struct Podcast: Codable, Identifiable, Hashable, Sendable {
@@ -159,7 +164,7 @@ final class FeedReader: NSObject, XMLParserDelegate {
         guard let title = reader.channel["title"], !reader.episodes.isEmpty else { return nil }
 
         return Podcast(id: address, title: title, author: reader.channel["itunes:author"] ?? "",
-                       about: plainText(reader.channel["description"] ?? reader.channel["itunes:summary"] ?? ""),
+                       about: Notes.clean(reader.channel["description"] ?? reader.channel["itunes:summary"] ?? ""),
                        artworkURL: reader.channel["artwork"], artwork: nil, followedAt: Date(),
                        episodes: newest(reader.episodes))
     }
@@ -185,9 +190,13 @@ final class FeedReader: NSObject, XMLParserDelegate {
             let address = attributes["url"] ?? ""
             let ending = URL(string: address)?.pathExtension.lowercased() ?? ""
             if type.hasPrefix("video") || (!type.hasPrefix("audio") && ["mp4", "m4v", "mov"].contains(ending)) {
-                if item["video"] == nil { item["video"] = address }
+                if item["video"] == nil {
+                    item["video"] = address
+                    item["video size"] = attributes["length"]
+                }
             } else if item["audio"] == nil, !type.hasPrefix("image") {
                 item["audio"] = address
+                item["audio size"] = attributes["length"]
             }
         } else if name == "itunes:image", parent == "channel" {
             channel["artwork"] = attributes["href"]
@@ -234,8 +243,10 @@ final class FeedReader: NSObject, XMLParserDelegate {
             date: Self.date(item["pubDate"] ?? ""),
             duration: Self.seconds(item["itunes:duration"] ?? ""),
             audio: audio,
-            notes: Self.plainText(notes),
-            isVideo: isVideo
+            notes: Notes.clean(notes),
+            isVideo: isVideo,
+            link: item["link"],
+            size: Int(item[isVideo ? "video size" : "audio size"] ?? "")
         ))
         // A long-running podcast can list thousands of episodes. The old ones are dropped as it goes.
         if episodes.count >= Self.keptEpisodes * 3 { episodes = Self.newest(episodes) }
@@ -272,24 +283,5 @@ final class FeedReader: NSObject, XMLParserDelegate {
     /// "3600", "60:00" and "1:00:00" are all one hour.
     private static func seconds(_ value: String) -> Double {
         value.split(separator: ":").reduce(0) { total, part in total * 60 + (Double(part) ?? 0) }
-    }
-
-    /// Turns web page text into plain text.
-    private static func plainText(_ html: String) -> String {
-        var result = html
-        let steps: [(String, String)] = [
-            ("(?is)<(script|style)[^>]*>.*?</\\1>", ""),
-            ("(?i)<br\\s*/?>", "\n"),
-            ("(?i)</(p|div|h[1-6]|ul|ol)>", "\n\n"),
-            ("(?i)<li[^>]*>", "\n• "),
-            ("<[^>]+>", ""),
-            ("&nbsp;|&#160;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;|&#34;", "\""),
-            ("&#39;|&apos;|&rsquo;|&#8217;", "'"), ("&ndash;|&#8211;", "–"), ("&amp;", "&"),
-            ("[ \\t]+", " "), (" ?\\n ?", "\n"), ("\\n{3,}", "\n\n")
-        ]
-        for (pattern, replacement) in steps {
-            result = result.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
-        }
-        return String(result.trimmingCharacters(in: .whitespacesAndNewlines).prefix(6000))
     }
 }
