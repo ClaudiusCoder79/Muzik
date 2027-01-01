@@ -9,6 +9,8 @@ final class Library: ObservableObject {
     @Published private(set) var songs: [Track] = []
     /// Every song, for choosing what goes in a playlist.
     @Published private(set) var allSongs: [Track] = []
+    @Published private(set) var artists: [ArtistGroup] = []
+    private var artistWork: Task<Void, Never>?
     @Published private(set) var albums: [MediaGroup] = []
     @Published private(set) var books: [MediaGroup] = []
     @Published private(set) var status: String?
@@ -114,6 +116,13 @@ final class Library: ObservableObject {
         songs = music.filter(isLoose)
         albums = Self.group(music.filter { !isLoose($0) }, isBook: false, fileAlbums: fileAlbums)
         books = Self.group(tracks.filter { $0.isBook }, isBook: true, fileAlbums: fileAlbums)
+        // Takes a moment with thousands of songs, so not while the screen waits.
+        let albums = albums
+        artistWork?.cancel()
+        artistWork = Task {
+            let found = await Task.detached(priority: .userInitiated) { ArtistSorter.group(music, albums: albums) }.value
+            if !Task.isCancelled { artists = found }
+        }
     }
 
     private static func group(_ tracks: [Track], isBook: Bool, fileAlbums: [String: String]) -> [MediaGroup] {

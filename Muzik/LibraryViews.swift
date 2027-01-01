@@ -242,6 +242,7 @@ struct LibraryTab: View {
             content
                 .navigationTitle(isBooks ? "Audiobooks" : "Music")
                 .navigationDestination(for: MediaGroup.self) { CollectionView(start: $0) }
+                .navigationDestination(for: ArtistID.self) { ArtistView(id: $0.id) }
                 .navigationDestination(for: UUID.self) { PlaylistView(id: $0) }
                 .navigationDestination(for: SmartList.self) { SmartListView(list: $0) }
                 .navigationDestination(for: RuleListID.self) { RuleListView(id: $0.id) }
@@ -282,6 +283,8 @@ struct LibraryTab: View {
                 EmptyLibrary(isBooks: isBooks, status: library.status)
                     .containerRelativeFrame(.vertical)
             }
+        } else if show == .artists && !isBooks {
+            artistList
         } else if show == .songs && !isBooks {
             songList
         } else if show == .playlists && !isBooks {
@@ -454,6 +457,25 @@ struct LibraryTab: View {
         }
     }
 
+    private var artistList: some View {
+        let artists = library.artists.filter { search.isEmpty || $0.name.localizedStandardContains(search) }
+        return List {
+            Section {
+                songPicker
+                scanStatus
+                if artists.isEmpty, !search.isEmpty {
+                    Text("No artists found.").foregroundStyle(.secondary)
+                }
+            }
+            .listRowSeparator(.hidden)
+            ForEach(artists) { artist in
+                NavigationLink(value: ArtistID(id: artist.id)) { ArtistRow(artist: artist) }
+                    .contextMenu { QueueButtons(tracks: artist.songs) }
+            }
+        }
+        .listStyle(.plain)
+    }
+
     private var songList: some View {
         let songs = matchingSongs
         return List {
@@ -572,6 +594,7 @@ struct LibraryTab: View {
     private var songPicker: some View {
         Picker("Show", selection: $show) {
             Text("Albums").tag(MusicSection.albums)
+            Text("Artists").tag(MusicSection.artists)
             Text("Songs").tag(MusicSection.songs)
             Text("Playlists").tag(MusicSection.playlists)
         }
@@ -610,7 +633,7 @@ struct LibraryTab: View {
     }
 }
 
-enum MusicSection { case albums, songs, playlists }
+enum MusicSection { case albums, artists, songs, playlists }
 
 struct EmptyLibrary: View {
     let isBooks: Bool
