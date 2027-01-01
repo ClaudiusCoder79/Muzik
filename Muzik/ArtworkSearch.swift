@@ -18,10 +18,29 @@ enum ArtworkSearch {
         let matches = try await search(kind, title: title, artist: artist).filter {
             isSame($0.title, title) && isSame($0.artist, artist)
         }
-        for match in matches.prefix(3) {
-            if let data = try await fetch(match.full) { return data }
+        return try await firstCover(matches.prefix(3).map(\.full))
+    }
+
+    /// Tries each picture. One that won't load doesn't spoil the others.
+    private static func firstCover(_ addresses: [URL]) async throws -> Data? {
+        var problem: Error?
+        for address in addresses {
+            do {
+                if let data = try await fetch(address) { return data }
+            } catch {
+                if isOffline(error) { throw error }
+                problem = error
+            }
         }
+        if let problem { throw problem }
         return nil
+    }
+
+    /// True if the trouble is this device's connection, not the service or the album.
+    static func isOffline(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        guard let code = (error as? URLError)?.code else { return false }
+        return [.notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff, .callIsActive, .cancelled].contains(code)
     }
 
     /// The cover for a book, using its tags, folder name and file name.
@@ -31,9 +50,7 @@ enum ArtworkSearch {
             let ranked = found
                 .compactMap { item in score(item, for: query).map { (item: item, score: $0) } }
                 .sorted { $0.score > $1.score }
-            for match in ranked.prefix(2) {
-                if let data = try await fetch(match.item.full) { return data }
-            }
+            if let data = try await firstCover(ranked.prefix(2).map(\.item.full)) { return data }
         }
         return nil
     }
@@ -57,7 +74,8 @@ enum ArtworkSearch {
         request.setValue("Muzik/1.1 ( https://github.com/ClaudiusCoder79/Muzik )", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 404 { return nil }
+        // Anything from 400 to 499 means asking again won't help, except "too slow" and "too many requests".
+        if (400..<500).contains(code), code != 408, code != 429 { return nil }
         guard (200..<300).contains(code) else { throw URLError(.badServerResponse) }
         return data
     }

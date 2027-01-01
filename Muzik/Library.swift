@@ -280,7 +280,10 @@ final class Library: ObservableObject {
 
     /// Looks up covers for anything without one. `again` also retries earlier misses.
     func findMissingArtwork(again: Bool = false) {
-        if again { UserDefaults.standard.removeObject(forKey: "artworkTried") }
+        if again {
+            UserDefaults.standard.removeObject(forKey: "artworkTried")
+            UserDefaults.standard.removeObject(forKey: "artworkFailed")
+        }
         guard artworkTask == nil, again || wantsArtwork else { return }
         artworkTask = Task { [weak self] in
             await self?.runArtworkSearch(always: again)
@@ -341,7 +344,10 @@ final class Library: ObservableObject {
     private func runArtworkSearch(always: Bool) async {
         let settings = UserDefaults.standard
         var tried = settings.dictionary(forKey: "artworkTried") as? [String: Double] ?? [:]
-        let monthAgo = Date().timeIntervalSince1970 - 30 * 24 * 3600
+        var failed = settings.dictionary(forKey: "artworkFailed") as? [String: Int] ?? [:]
+        let day = 24.0 * 3600
+        let monthAgo = Date().timeIntervalSince1970 - 30 * day
+        var failuresInARow = 0
         let jobs = missingArtwork().filter { (tried[$0.memo] ?? 0) < monthAgo }
 
         for (number, job) in jobs.enumerated() {
@@ -358,10 +364,23 @@ final class Library: ObservableObject {
                     _ = await setArtwork(data, for: job.ids)
                 }
                 tried[job.memo] = Date().timeIntervalSince1970
-                settings.set(tried, forKey: "artworkTried")
+                failed[job.memo] = nil
+                failuresInARow = 0
             } catch {
-                return // Offline or the service is busy. Try again next time.
+                // No connection: nothing wrong with this one, so try again next time.
+                if ArtworkSearch.isOffline(error) { return }
+                // The service had trouble with it. Leave it for a day, then a week, then a month,
+                // and go on with the others.
+                let times = (failed[job.memo] ?? 0) + 1
+                failed[job.memo] = times
+                let wait = times == 1 ? day : (times == 2 ? 7 * day : 30 * day)
+                tried[job.memo] = monthAgo + wait
+                failuresInARow += 1
             }
+            settings.set(tried, forKey: "artworkTried")
+            settings.set(failed, forKey: "artworkFailed")
+            // The whole service seems to be down.
+            if failuresInARow >= 5 { return }
         }
     }
 
